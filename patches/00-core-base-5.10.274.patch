@@ -1,0 +1,293 @@
+diff --git a/include/linux/mutex.h b/include/linux/mutex.h
+index bc20db59f..7366cbb8d 100644
+--- a/include/linux/mutex.h
++++ b/include/linux/mutex.h
+@@ -20,6 +20,9 @@
+ #include <linux/osq_lock.h>
+ #include <linux/debug_locks.h>
+ #include <linux/cleanup.h>
++#ifdef CONFIG_MUTEX_PI
++#include <linux/rtmutex.h>
++#endif
+ 
+ struct ww_acquire_ctx;
+ 
+@@ -52,12 +55,23 @@ struct ww_acquire_ctx;
+  *   locks and tasks (and only those tasks)
+  */
+ struct mutex {
++#ifdef CONFIG_MUTEX_PI
++	/* The backend is fixed until the next initialization. */
++	bool			pi_enabled;
++	union {
++		struct rt_mutex	pi_lock;
++		struct {
++#endif
+ 	atomic_long_t		owner;
+ 	spinlock_t		wait_lock;
+ #ifdef CONFIG_MUTEX_SPIN_ON_OWNER
+ 	struct optimistic_spin_queue osq; /* Spinner MCS lock */
+ #endif
+ 	struct list_head	wait_list;
++#ifdef CONFIG_MUTEX_PI
++		};
++	};
++#endif
+ #ifdef CONFIG_DEBUG_MUTEXES
+ 	void			*magic;
+ #endif
+@@ -143,6 +157,28 @@ do {									\
+ extern void __mutex_init(struct mutex *lock, const char *name,
+ 			 struct lock_class_key *key);
+ 
++#ifdef CONFIG_MUTEX_PI
++extern void __mutex_init_pi(struct mutex *lock, const char *name,
++			    struct lock_class_key *key);
++
++#define mutex_init_pi(mutex)						\
++do {									\
++	static struct lock_class_key __key;				\
++	__mutex_init_pi((mutex), #mutex, &__key);				\
++} while (0)
++
++#define DEFINE_MUTEX_PI(lockname)					\
++	struct mutex lockname = {					\
++		.pi_enabled = true,					\
++		.pi_lock = __RT_MUTEX_INITIALIZER(lockname.pi_lock)	\
++		__DEBUG_MUTEX_INITIALIZER(lockname)			\
++		__DEP_MAP_MUTEX_INITIALIZER(lockname)			\
++	}
++#else
++#define mutex_init_pi(mutex)	mutex_init(mutex)
++#define DEFINE_MUTEX_PI(name)	DEFINE_MUTEX(name)
++#endif
++
+ /**
+  * mutex_is_locked - is the mutex locked
+  * @lock: the mutex to be queried
+diff --git a/kernel/Kconfig.locks b/kernel/Kconfig.locks
+index 3de8fd118..ab90a18f7 100644
+--- a/kernel/Kconfig.locks
++++ b/kernel/Kconfig.locks
+@@ -228,6 +228,15 @@ config MUTEX_SPIN_ON_OWNER
+ 	def_bool y
+ 	depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW
+ 
++config MUTEX_PI
++	bool "Opt-in priority inheritance for mutexes"
++	depends on RT_MUTEXES
++	help
++	  Enable priority inheritance for kernel mutexes explicitly initialized
++	  with mutex_init_pi() or DEFINE_MUTEX_PI(). Existing mutexes, including
++	  ww_mutexes, continue to use the normal mutex implementation.
++	  Without this option both PI initializers create normal mutexes.
++
+ config RWSEM_SPIN_ON_OWNER
+        def_bool y
+        depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW
+diff --git a/kernel/locking/mutex.c b/kernel/locking/mutex.c
+index 860619016..c5e5e1549 100644
+--- a/kernel/locking/mutex.c
++++ b/kernel/locking/mutex.c
+@@ -36,9 +36,34 @@
+ # include "mutex.h"
+ #endif
+ 
++#ifdef CONFIG_MUTEX_PI
++#include "rtmutex_common.h"
++
++void __mutex_init_pi(struct mutex *lock, const char *name,
++		     struct lock_class_key *key)
++{
++	__rt_mutex_init(&lock->pi_lock, name, key);
++	debug_mutex_init(lock, name, key);
++	lock->pi_enabled = true;
++}
++EXPORT_SYMBOL(__mutex_init_pi);
++#endif
++
++static inline bool mutex_uses_pi(const struct mutex *lock)
++{
++#ifdef CONFIG_MUTEX_PI
++	return lock->pi_enabled;
++#else
++	return false;
++#endif
++}
++
+ void
+ __mutex_init(struct mutex *lock, const char *name, struct lock_class_key *key)
+ {
++#ifdef CONFIG_MUTEX_PI
++	lock->pi_enabled = false;
++#endif
+ 	atomic_long_set(&lock->owner, 0);
+ 	spin_lock_init(&lock->wait_lock);
+ 	INIT_LIST_HEAD(&lock->wait_list);
+@@ -72,6 +97,10 @@ EXPORT_SYMBOL(__mutex_init);
+  */
+ static inline struct task_struct *__mutex_owner(struct mutex *lock)
+ {
++#ifdef CONFIG_MUTEX_PI
++	if (mutex_uses_pi(lock))
++		return rt_mutex_owner(&lock->pi_lock);
++#endif
+ 	return (struct task_struct *)(atomic_long_read(&lock->owner) & ~MUTEX_FLAGS);
+ }
+ 
+@@ -290,7 +319,7 @@ void __sched mutex_lock(struct mutex *lock)
+ {
+ 	might_sleep();
+ 
+-	if (!__mutex_trylock_fast(lock))
++	if (mutex_uses_pi(lock) || !__mutex_trylock_fast(lock))
+ 		__mutex_lock_slowpath(lock);
+ }
+ EXPORT_SYMBOL(mutex_lock);
+@@ -743,6 +772,16 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
+  */
+ void __sched mutex_unlock(struct mutex *lock)
+ {
++#ifdef CONFIG_MUTEX_PI
++	if (mutex_uses_pi(lock)) {
++#ifdef CONFIG_DEBUG_MUTEXES
++		DEBUG_LOCKS_WARN_ON(lock->magic != lock);
++#endif
++		mutex_release(&lock->dep_map, _RET_IP_);
++		rt_mutex_unlock_nolockdep(&lock->pi_lock);
++		return;
++	}
++#endif
+ #ifndef CONFIG_DEBUG_LOCK_ALLOC
+ 	if (__mutex_unlock_fast(lock))
+ 		return;
+@@ -1106,6 +1145,21 @@ static int __sched
+ __mutex_lock(struct mutex *lock, long state, unsigned int subclass,
+ 	     struct lockdep_map *nest_lock, unsigned long ip)
+ {
++#ifdef CONFIG_MUTEX_PI
++	if (mutex_uses_pi(lock)) {
++		int ret;
++
++		might_sleep();
++#ifdef CONFIG_DEBUG_MUTEXES
++		DEBUG_LOCKS_WARN_ON(lock->magic != lock);
++#endif
++		mutex_acquire_nest(&lock->dep_map, subclass, 0, nest_lock, ip);
++		ret = rt_mutex_lock_nolockdep(&lock->pi_lock, state);
++		if (ret)
++			mutex_release(&lock->dep_map, ip);
++		return ret;
++	}
++#endif
+ 	return __mutex_lock_common(lock, state, subclass, nest_lock, ip, NULL, false);
+ }
+ 
+@@ -1313,7 +1367,7 @@ int __sched mutex_lock_interruptible(struct mutex *lock)
+ {
+ 	might_sleep();
+ 
+-	if (__mutex_trylock_fast(lock))
++	if (!mutex_uses_pi(lock) && __mutex_trylock_fast(lock))
+ 		return 0;
+ 
+ 	return __mutex_lock_interruptible_slowpath(lock);
+@@ -1337,7 +1391,7 @@ int __sched mutex_lock_killable(struct mutex *lock)
+ {
+ 	might_sleep();
+ 
+-	if (__mutex_trylock_fast(lock))
++	if (!mutex_uses_pi(lock) && __mutex_trylock_fast(lock))
+ 		return 0;
+ 
+ 	return __mutex_lock_killable_slowpath(lock);
+@@ -1421,7 +1475,12 @@ int __sched mutex_trylock(struct mutex *lock)
+ 	DEBUG_LOCKS_WARN_ON(lock->magic != lock);
+ #endif
+ 
+-	locked = __mutex_trylock(lock);
++#ifdef CONFIG_MUTEX_PI
++	if (mutex_uses_pi(lock))
++		locked = rt_mutex_trylock_nolockdep(&lock->pi_lock);
++	else
++#endif
++		locked = __mutex_trylock(lock);
+ 	if (locked)
+ 		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
+ 
+diff --git a/kernel/locking/rtmutex.c b/kernel/locking/rtmutex.c
+index 9cfe7f0aa..230ceddac 100644
+--- a/kernel/locking/rtmutex.c
++++ b/kernel/locking/rtmutex.c
+@@ -1179,19 +1179,12 @@ __rt_mutex_slowlock(struct rt_mutex *lock, int state,
+ 		if (try_to_take_rt_mutex(lock, current, waiter))
+ 			break;
+ 
+-		/*
+-		 * TASK_INTERRUPTIBLE checks for signals and
+-		 * timeout. Ignored otherwise.
+-		 */
+-		if (likely(state == TASK_INTERRUPTIBLE)) {
+-			/* Signal pending? */
+-			if (signal_pending(current))
+-				ret = -EINTR;
+-			if (timeout && !timeout->task)
+-				ret = -ETIMEDOUT;
+-			if (ret)
+-				break;
+-		}
++		if (signal_pending_state(state, current))
++			ret = -EINTR;
++		if (state == TASK_INTERRUPTIBLE && timeout && !timeout->task)
++			ret = -ETIMEDOUT;
++		if (ret)
++			break;
+ 
+ 		raw_spin_unlock_irq(&lock->wait_lock);
+ 
+@@ -1470,6 +1463,27 @@ rt_mutex_fastunlock(struct rt_mutex *lock,
+ 		rt_mutex_postunlock(&wake_q);
+ }
+ 
++#ifdef CONFIG_MUTEX_PI
++/* Called with lockdep ownership recorded on the outer struct mutex. */
++int __sched rt_mutex_lock_nolockdep(struct rt_mutex *lock, int state)
++{
++	return rt_mutex_fastlock(lock, state, rt_mutex_slowlock);
++}
++
++int __sched rt_mutex_trylock_nolockdep(struct rt_mutex *lock)
++{
++	if (WARN_ON_ONCE(in_irq() || in_nmi() || in_serving_softirq()))
++		return 0;
++
++	return rt_mutex_fasttrylock(lock, rt_mutex_slowtrylock);
++}
++
++void __sched rt_mutex_unlock_nolockdep(struct rt_mutex *lock)
++{
++	rt_mutex_fastunlock(lock, rt_mutex_slowunlock);
++}
++#endif
++
+ static inline void __rt_mutex_lock(struct rt_mutex *lock, unsigned int subclass)
+ {
+ 	might_sleep();
+diff --git a/kernel/locking/rtmutex_common.h b/kernel/locking/rtmutex_common.h
+index ca6fb4890..2f961ed8c 100644
+--- a/kernel/locking/rtmutex_common.h
++++ b/kernel/locking/rtmutex_common.h
+@@ -127,6 +127,13 @@ enum rtmutex_chainwalk {
+ 	RT_MUTEX_FULL_CHAINWALK,
+ };
+ 
++/* The mutex API accounts for lockdep on struct mutex, not the backend. */
++#ifdef CONFIG_MUTEX_PI
++int rt_mutex_lock_nolockdep(struct rt_mutex *lock, int state);
++int rt_mutex_trylock_nolockdep(struct rt_mutex *lock);
++void rt_mutex_unlock_nolockdep(struct rt_mutex *lock);
++#endif
++
+ /*
+  * PI-futex support (proxy locking functions, etc.):
+  */
