@@ -1,5 +1,5 @@
 diff --git a/include/linux/mutex.h b/include/linux/mutex.h
-index bc20db59f..7366cbb8d 100644
+index bc20db59f..432333f42 100644
 --- a/include/linux/mutex.h
 +++ b/include/linux/mutex.h
 @@ -20,6 +20,9 @@
@@ -12,13 +12,11 @@ index bc20db59f..7366cbb8d 100644
  
  struct ww_acquire_ctx;
  
-@@ -52,12 +55,23 @@ struct ww_acquire_ctx;
+@@ -52,12 +55,21 @@ struct ww_acquire_ctx;
   *   locks and tasks (and only those tasks)
   */
  struct mutex {
 +#ifdef CONFIG_MUTEX_PI
-+	/* The backend is fixed until the next initialization. */
-+	bool			pi_enabled;
 +	union {
 +		struct rt_mutex	pi_lock;
 +		struct {
@@ -36,7 +34,7 @@ index bc20db59f..7366cbb8d 100644
  #ifdef CONFIG_DEBUG_MUTEXES
  	void			*magic;
  #endif
-@@ -143,6 +157,28 @@ do {									\
+@@ -143,6 +155,28 @@ do {									\
  extern void __mutex_init(struct mutex *lock, const char *name,
  			 struct lock_class_key *key);
  
@@ -52,8 +50,8 @@ index bc20db59f..7366cbb8d 100644
 +
 +#define DEFINE_MUTEX_PI(lockname)					\
 +	struct mutex lockname = {					\
-+		.pi_enabled = true,					\
-+		.pi_lock = __RT_MUTEX_INITIALIZER(lockname.pi_lock)	\
++		.pi_lock = __RT_MUTEX_INITIALIZER_TAG(lockname.pi_lock,	\
++						     RT_MUTEX_PI_TAG)	\
 +		__DEBUG_MUTEX_INITIALIZER(lockname)			\
 +		__DEP_MAP_MUTEX_INITIALIZER(lockname)			\
 +	}
@@ -65,6 +63,62 @@ index bc20db59f..7366cbb8d 100644
  /**
   * mutex_is_locked - is the mutex locked
   * @lock: the mutex to be queried
+diff --git a/include/linux/rtmutex.h b/include/linux/rtmutex.h
+index 6fd615a0e..2383ed641 100644
+--- a/include/linux/rtmutex.h
++++ b/include/linux/rtmutex.h
+@@ -27,10 +27,23 @@ extern int max_lock_depth; /* for sysctl */
+  *              caches top-waiter (leftmost node).
+  * @owner:	the mutex owner
+  */
++#ifdef CONFIG_MUTEX_PI
++/* Immutable for a published lock; does not mean the lock is held. */
++#define RT_MUTEX_PI_TAG		8UL
++#else
++#define RT_MUTEX_PI_TAG		0UL
++#endif
++
+ struct rt_mutex {
++#ifdef CONFIG_MUTEX_PI
++	/* Shares the owner word with the non-PI backend of struct mutex. */
++	struct task_struct	*owner;
++#endif
+ 	raw_spinlock_t		wait_lock;
+ 	struct rb_root_cached   waiters;
++#ifndef CONFIG_MUTEX_PI
+ 	struct task_struct	*owner;
++#endif
+ #ifdef CONFIG_DEBUG_RT_MUTEXES
+ 	int			save_state;
+ 	const char		*name, *file;
+@@ -82,13 +95,16 @@ do { \
+ #define __DEP_MAP_RT_MUTEX_INITIALIZER(mutexname)
+ #endif
+ 
+-#define __RT_MUTEX_INITIALIZER(mutexname) \
++#define __RT_MUTEX_INITIALIZER_TAG(mutexname, tag) \
+ 	{ .wait_lock = __RAW_SPIN_LOCK_UNLOCKED(mutexname.wait_lock) \
+ 	, .waiters = RB_ROOT_CACHED \
+-	, .owner = NULL \
++	, .owner = (struct task_struct *)(tag) \
+ 	__DEBUG_RT_MUTEX_INITIALIZER(mutexname) \
+ 	__DEP_MAP_RT_MUTEX_INITIALIZER(mutexname)}
+ 
++#define __RT_MUTEX_INITIALIZER(mutexname) \
++	__RT_MUTEX_INITIALIZER_TAG(mutexname, 0)
++
+ #define DEFINE_RT_MUTEX(mutexname) \
+ 	struct rt_mutex mutexname = __RT_MUTEX_INITIALIZER(mutexname)
+ 
+@@ -100,7 +116,7 @@ do { \
+  */
+ static inline int rt_mutex_is_locked(struct rt_mutex *lock)
+ {
+-	return lock->owner != NULL;
++	return ((unsigned long)READ_ONCE(lock->owner) & ~RT_MUTEX_PI_TAG) != 0;
+ }
+ 
+ extern void __rt_mutex_init(struct rt_mutex *lock, const char *name, struct lock_class_key *key);
 diff --git a/kernel/Kconfig.locks b/kernel/Kconfig.locks
 index 3de8fd118..ab90a18f7 100644
 --- a/kernel/Kconfig.locks
@@ -86,22 +140,26 @@ index 3de8fd118..ab90a18f7 100644
         def_bool y
         depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW
 diff --git a/kernel/locking/mutex.c b/kernel/locking/mutex.c
-index 860619016..c5e5e1549 100644
+index 860619016..c6fe443f2 100644
 --- a/kernel/locking/mutex.c
 +++ b/kernel/locking/mutex.c
-@@ -36,9 +36,34 @@
+@@ -36,6 +36,32 @@
  # include "mutex.h"
  #endif
  
 +#ifdef CONFIG_MUTEX_PI
 +#include "rtmutex_common.h"
 +
++static_assert(L1_CACHE_BYTES >= 2 * RT_MUTEX_PI_TAG);
++static_assert(offsetof(struct mutex, owner) == offsetof(struct mutex, pi_lock.owner));
++static_assert(sizeof_field(struct mutex, owner) == sizeof_field(struct rt_mutex, owner));
++
 +void __mutex_init_pi(struct mutex *lock, const char *name,
 +		     struct lock_class_key *key)
 +{
 +	__rt_mutex_init(&lock->pi_lock, name, key);
 +	debug_mutex_init(lock, name, key);
-+	lock->pi_enabled = true;
++	lock->pi_lock.owner = (struct task_struct *)RT_MUTEX_PI_TAG;
 +}
 +EXPORT_SYMBOL(__mutex_init_pi);
 +#endif
@@ -109,7 +167,7 @@ index 860619016..c5e5e1549 100644
 +static inline bool mutex_uses_pi(const struct mutex *lock)
 +{
 +#ifdef CONFIG_MUTEX_PI
-+	return lock->pi_enabled;
++	return atomic_long_read(&lock->owner) & RT_MUTEX_PI_TAG;
 +#else
 +	return false;
 +#endif
@@ -118,13 +176,17 @@ index 860619016..c5e5e1549 100644
  void
  __mutex_init(struct mutex *lock, const char *name, struct lock_class_key *key)
  {
+@@ -64,6 +90,9 @@ EXPORT_SYMBOL(__mutex_init);
+ #define MUTEX_FLAG_PICKUP	0x04
+ 
+ #define MUTEX_FLAGS		0x07
 +#ifdef CONFIG_MUTEX_PI
-+	lock->pi_enabled = false;
++static_assert(!(MUTEX_FLAGS & RT_MUTEX_PI_TAG));
 +#endif
- 	atomic_long_set(&lock->owner, 0);
- 	spin_lock_init(&lock->wait_lock);
- 	INIT_LIST_HEAD(&lock->wait_list);
-@@ -72,6 +97,10 @@ EXPORT_SYMBOL(__mutex_init);
+ 
+ /*
+  * Internal helper function; C doesn't allow us to hide it :/
+@@ -72,6 +101,10 @@ EXPORT_SYMBOL(__mutex_init);
   */
  static inline struct task_struct *__mutex_owner(struct mutex *lock)
  {
@@ -135,7 +197,7 @@ index 860619016..c5e5e1549 100644
  	return (struct task_struct *)(atomic_long_read(&lock->owner) & ~MUTEX_FLAGS);
  }
  
-@@ -290,7 +319,7 @@ void __sched mutex_lock(struct mutex *lock)
+@@ -290,7 +323,7 @@ void __sched mutex_lock(struct mutex *lock)
  {
  	might_sleep();
  
@@ -144,7 +206,7 @@ index 860619016..c5e5e1549 100644
  		__mutex_lock_slowpath(lock);
  }
  EXPORT_SYMBOL(mutex_lock);
-@@ -743,6 +772,16 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
+@@ -743,6 +776,16 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
   */
  void __sched mutex_unlock(struct mutex *lock)
  {
@@ -161,7 +223,7 @@ index 860619016..c5e5e1549 100644
  #ifndef CONFIG_DEBUG_LOCK_ALLOC
  	if (__mutex_unlock_fast(lock))
  		return;
-@@ -1106,6 +1145,21 @@ static int __sched
+@@ -1106,6 +1149,21 @@ static int __sched
  __mutex_lock(struct mutex *lock, long state, unsigned int subclass,
  	     struct lockdep_map *nest_lock, unsigned long ip)
  {
@@ -183,7 +245,7 @@ index 860619016..c5e5e1549 100644
  	return __mutex_lock_common(lock, state, subclass, nest_lock, ip, NULL, false);
  }
  
-@@ -1313,7 +1367,7 @@ int __sched mutex_lock_interruptible(struct mutex *lock)
+@@ -1313,7 +1371,7 @@ int __sched mutex_lock_interruptible(struct mutex *lock)
  {
  	might_sleep();
  
@@ -192,7 +254,7 @@ index 860619016..c5e5e1549 100644
  		return 0;
  
  	return __mutex_lock_interruptible_slowpath(lock);
-@@ -1337,7 +1391,7 @@ int __sched mutex_lock_killable(struct mutex *lock)
+@@ -1337,7 +1395,7 @@ int __sched mutex_lock_killable(struct mutex *lock)
  {
  	might_sleep();
  
@@ -201,7 +263,7 @@ index 860619016..c5e5e1549 100644
  		return 0;
  
  	return __mutex_lock_killable_slowpath(lock);
-@@ -1421,7 +1475,12 @@ int __sched mutex_trylock(struct mutex *lock)
+@@ -1421,7 +1479,12 @@ int __sched mutex_trylock(struct mutex *lock)
  	DEBUG_LOCKS_WARN_ON(lock->magic != lock);
  #endif
  
@@ -216,10 +278,108 @@ index 860619016..c5e5e1549 100644
  		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
  
 diff --git a/kernel/locking/rtmutex.c b/kernel/locking/rtmutex.c
-index 9cfe7f0aa..230ceddac 100644
+index 9cfe7f0aa..0cabc7ff1 100644
 --- a/kernel/locking/rtmutex.c
 +++ b/kernel/locking/rtmutex.c
-@@ -1179,19 +1179,12 @@ __rt_mutex_slowlock(struct rt_mutex *lock, int state,
+@@ -26,7 +26,9 @@
+  * lock->owner state tracking:
+  *
+  * lock->owner holds the task_struct pointer of the owner. Bit 0
+- * is used to keep track of the "lock has waiters" state.
++ * is used to keep track of the "lock has waiters" state. The optional
++ * RT_MUTEX_PI_TAG is immutable and independent of owner/waiter state. The
++ * state table and transition examples below omit this tag for clarity.
+  *
+  * owner	bit0
+  * NULL		0	lock is free (fast acquire possible)
+@@ -49,10 +51,15 @@
+  * set this bit before looking at the lock.
+  */
+ 
++static inline unsigned long rt_mutex_owner_tag(struct rt_mutex *lock)
++{
++	return (unsigned long)READ_ONCE(lock->owner) & RT_MUTEX_PI_TAG;
++}
++
+ static void
+ rt_mutex_set_owner(struct rt_mutex *lock, struct task_struct *owner)
+ {
+-	unsigned long val = (unsigned long)owner;
++	unsigned long val = (unsigned long)owner | rt_mutex_owner_tag(lock);
+ 
+ 	if (rt_mutex_has_waiters(lock))
+ 		val |= RT_MUTEX_HAS_WAITERS;
+@@ -141,8 +148,25 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
+  * set up.
+  */
+ #ifndef CONFIG_DEBUG_RT_MUTEXES
+-# define rt_mutex_cmpxchg_acquire(l,c,n) (cmpxchg_acquire(&l->owner, c, n) == c)
+-# define rt_mutex_cmpxchg_release(l,c,n) (cmpxchg_release(&l->owner, c, n) == c)
++static inline bool rt_mutex_cmpxchg_acquire(struct rt_mutex *lock,
++					    struct task_struct *old,
++					    struct task_struct *new,
++					    unsigned long tag)
++{
++	old = (void *)((unsigned long)old | tag);
++	new = (void *)((unsigned long)new | tag);
++	return cmpxchg_acquire(&lock->owner, old, new) == old;
++}
++
++static inline bool rt_mutex_cmpxchg_release(struct rt_mutex *lock,
++					    struct task_struct *old,
++					    struct task_struct *new,
++					    unsigned long tag)
++{
++	old = (void *)((unsigned long)old | tag);
++	new = (void *)((unsigned long)new | tag);
++	return cmpxchg_release(&lock->owner, old, new) == old;
++}
+ 
+ /*
+  * Callers must hold the ->wait_lock -- which is the whole purpose as we force
+@@ -170,6 +194,7 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
+ 	__releases(lock->wait_lock)
+ {
+ 	struct task_struct *owner = rt_mutex_owner(lock);
++	unsigned long tag = rt_mutex_owner_tag(lock);
+ 
+ 	clear_rt_mutex_waiters(lock);
+ 	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
+@@ -197,12 +222,12 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
+ 	 *					lock(wait_lock);
+ 	 *					acquire(lock);
+ 	 */
+-	return rt_mutex_cmpxchg_release(lock, owner, NULL);
++	return rt_mutex_cmpxchg_release(lock, owner, NULL, tag);
+ }
+ 
+ #else
+-# define rt_mutex_cmpxchg_acquire(l,c,n)	(0)
+-# define rt_mutex_cmpxchg_release(l,c,n)	(0)
++# define rt_mutex_cmpxchg_acquire(l, c, n, tag)	(0)
++# define rt_mutex_cmpxchg_release(l, c, n, tag)	(0)
+ 
+ static inline void mark_rt_mutex_waiters(struct rt_mutex *lock)
+ {
+@@ -217,7 +242,7 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
+ 					unsigned long flags)
+ 	__releases(lock->wait_lock)
+ {
+-	lock->owner = NULL;
++	rt_mutex_set_owner(lock, NULL);
+ 	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
+ 	return true;
+ }
+@@ -1039,7 +1064,7 @@ static void mark_wakeup_next_waiter(struct wake_q_head *wake_q,
+ 	 * slow path making sure no task of lower priority than
+ 	 * the top waiter can steal this lock.
+ 	 */
+-	lock->owner = (void *) RT_MUTEX_HAS_WAITERS;
++	lock->owner = (void *)(RT_MUTEX_HAS_WAITERS | rt_mutex_owner_tag(lock));
+ 
+ 	/*
+ 	 * We deboosted before waking the top waiter task such that we don't
+@@ -1179,19 +1204,12 @@ __rt_mutex_slowlock(struct rt_mutex *lock, int state,
  		if (try_to_take_rt_mutex(lock, current, waiter))
  			break;
  
@@ -245,7 +405,58 @@ index 9cfe7f0aa..230ceddac 100644
  
  		raw_spin_unlock_irq(&lock->wait_lock);
  
-@@ -1470,6 +1463,27 @@ rt_mutex_fastunlock(struct rt_mutex *lock,
+@@ -1409,12 +1427,12 @@ static bool __sched rt_mutex_slowunlock(struct rt_mutex *lock,
+  * architecture does not support cmpxchg or when debugging is enabled.
+  */
+ static inline int
+-rt_mutex_fastlock(struct rt_mutex *lock, int state,
++rt_mutex_fastlock(struct rt_mutex *lock, int state, unsigned long tag,
+ 		  int (*slowfn)(struct rt_mutex *lock, int state,
+ 				struct hrtimer_sleeper *timeout,
+ 				enum rtmutex_chainwalk chwalk))
+ {
+-	if (likely(rt_mutex_cmpxchg_acquire(lock, NULL, current)))
++	if (likely(rt_mutex_cmpxchg_acquire(lock, NULL, current, tag)))
+ 		return 0;
+ 
+ 	return slowfn(lock, state, NULL, RT_MUTEX_MIN_CHAINWALK);
+@@ -1429,17 +1447,17 @@ rt_mutex_timed_fastlock(struct rt_mutex *lock, int state,
+ 				      enum rtmutex_chainwalk chwalk))
+ {
+ 	if (chwalk == RT_MUTEX_MIN_CHAINWALK &&
+-	    likely(rt_mutex_cmpxchg_acquire(lock, NULL, current)))
++	    likely(rt_mutex_cmpxchg_acquire(lock, NULL, current, 0)))
+ 		return 0;
+ 
+ 	return slowfn(lock, state, timeout, chwalk);
+ }
+ 
+ static inline int
+-rt_mutex_fasttrylock(struct rt_mutex *lock,
++rt_mutex_fasttrylock(struct rt_mutex *lock, unsigned long tag,
+ 		     int (*slowfn)(struct rt_mutex *lock))
+ {
+-	if (likely(rt_mutex_cmpxchg_acquire(lock, NULL, current)))
++	if (likely(rt_mutex_cmpxchg_acquire(lock, NULL, current, tag)))
+ 		return 1;
+ 
+ 	return slowfn(lock);
+@@ -1457,25 +1475,46 @@ void rt_mutex_postunlock(struct wake_q_head *wake_q)
+ }
+ 
+ static inline void
+-rt_mutex_fastunlock(struct rt_mutex *lock,
++rt_mutex_fastunlock(struct rt_mutex *lock, unsigned long tag,
+ 		    bool (*slowfn)(struct rt_mutex *lock,
+ 				   struct wake_q_head *wqh))
+ {
+ 	DEFINE_WAKE_Q(wake_q);
+ 
+-	if (likely(rt_mutex_cmpxchg_release(lock, current, NULL)))
++	if (likely(rt_mutex_cmpxchg_release(lock, current, NULL, tag)))
+ 		return;
+ 
+ 	if (slowfn(lock, &wake_q))
  		rt_mutex_postunlock(&wake_q);
  }
  
@@ -253,7 +464,7 @@ index 9cfe7f0aa..230ceddac 100644
 +/* Called with lockdep ownership recorded on the outer struct mutex. */
 +int __sched rt_mutex_lock_nolockdep(struct rt_mutex *lock, int state)
 +{
-+	return rt_mutex_fastlock(lock, state, rt_mutex_slowlock);
++	return rt_mutex_fastlock(lock, state, RT_MUTEX_PI_TAG, rt_mutex_slowlock);
 +}
 +
 +int __sched rt_mutex_trylock_nolockdep(struct rt_mutex *lock)
@@ -261,22 +472,65 @@ index 9cfe7f0aa..230ceddac 100644
 +	if (WARN_ON_ONCE(in_irq() || in_nmi() || in_serving_softirq()))
 +		return 0;
 +
-+	return rt_mutex_fasttrylock(lock, rt_mutex_slowtrylock);
++	return rt_mutex_fasttrylock(lock, RT_MUTEX_PI_TAG, rt_mutex_slowtrylock);
 +}
 +
 +void __sched rt_mutex_unlock_nolockdep(struct rt_mutex *lock)
 +{
-+	rt_mutex_fastunlock(lock, rt_mutex_slowunlock);
++	rt_mutex_fastunlock(lock, RT_MUTEX_PI_TAG, rt_mutex_slowunlock);
 +}
 +#endif
 +
  static inline void __rt_mutex_lock(struct rt_mutex *lock, unsigned int subclass)
  {
  	might_sleep();
+ 
+ 	mutex_acquire(&lock->dep_map, subclass, 0, _RET_IP_);
+-	rt_mutex_fastlock(lock, TASK_UNINTERRUPTIBLE, rt_mutex_slowlock);
++	rt_mutex_fastlock(lock, TASK_UNINTERRUPTIBLE, 0, rt_mutex_slowlock);
+ }
+ 
+ #ifdef CONFIG_DEBUG_LOCK_ALLOC
+@@ -1521,7 +1560,7 @@ int __sched rt_mutex_lock_interruptible(struct rt_mutex *lock)
+ 	might_sleep();
+ 
+ 	mutex_acquire(&lock->dep_map, 0, 0, _RET_IP_);
+-	ret = rt_mutex_fastlock(lock, TASK_INTERRUPTIBLE, rt_mutex_slowlock);
++	ret = rt_mutex_fastlock(lock, TASK_INTERRUPTIBLE, 0, rt_mutex_slowlock);
+ 	if (ret)
+ 		mutex_release(&lock->dep_map, _RET_IP_);
+ 
+@@ -1591,7 +1630,7 @@ int __sched rt_mutex_trylock(struct rt_mutex *lock)
+ 	if (WARN_ON_ONCE(in_irq() || in_nmi() || in_serving_softirq()))
+ 		return 0;
+ 
+-	ret = rt_mutex_fasttrylock(lock, rt_mutex_slowtrylock);
++	ret = rt_mutex_fasttrylock(lock, 0, rt_mutex_slowtrylock);
+ 	if (ret)
+ 		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
+ 
+@@ -1607,7 +1646,7 @@ EXPORT_SYMBOL_GPL(rt_mutex_trylock);
+ void __sched rt_mutex_unlock(struct rt_mutex *lock)
+ {
+ 	mutex_release(&lock->dep_map, _RET_IP_);
+-	rt_mutex_fastunlock(lock, rt_mutex_slowunlock);
++	rt_mutex_fastunlock(lock, 0, rt_mutex_slowunlock);
+ }
+ EXPORT_SYMBOL_GPL(rt_mutex_unlock);
+ 
 diff --git a/kernel/locking/rtmutex_common.h b/kernel/locking/rtmutex_common.h
-index ca6fb4890..2f961ed8c 100644
+index ca6fb4890..51b6c9ec8 100644
 --- a/kernel/locking/rtmutex_common.h
 +++ b/kernel/locking/rtmutex_common.h
+@@ -109,7 +109,7 @@ static inline struct task_struct *rt_mutex_owner(struct rt_mutex *lock)
+ {
+ 	unsigned long owner = (unsigned long) READ_ONCE(lock->owner);
+ 
+-	return (struct task_struct *) (owner & ~RT_MUTEX_HAS_WAITERS);
++	return (struct task_struct *)(owner & ~(RT_MUTEX_HAS_WAITERS | RT_MUTEX_PI_TAG));
+ }
+ 
+ /*
 @@ -127,6 +127,13 @@ enum rtmutex_chainwalk {
  	RT_MUTEX_FULL_CHAINWALK,
  };
