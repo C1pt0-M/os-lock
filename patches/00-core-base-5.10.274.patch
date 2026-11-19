@@ -140,7 +140,7 @@ index 3de8fd118..ab90a18f7 100644
         def_bool y
         depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW
 diff --git a/kernel/locking/mutex.c b/kernel/locking/mutex.c
-index 860619016..e27e98a15 100644
+index 860619016..95c6d935b 100644
 --- a/kernel/locking/mutex.c
 +++ b/kernel/locking/mutex.c
 @@ -36,6 +36,32 @@
@@ -197,16 +197,23 @@ index 860619016..e27e98a15 100644
  	return (struct task_struct *)(atomic_long_read(&lock->owner) & ~MUTEX_FLAGS);
  }
  
-@@ -290,7 +323,7 @@ void __sched mutex_lock(struct mutex *lock)
+@@ -290,7 +323,15 @@ void __sched mutex_lock(struct mutex *lock)
  {
  	might_sleep();
  
--	if (!__mutex_trylock_fast(lock))
++#if defined(CONFIG_MUTEX_PI) && !defined(CONFIG_DEBUG_MUTEXES)
++	if (mutex_uses_pi(lock)) {
++		rt_mutex_lock_nolockdep(&lock->pi_lock, TASK_UNINTERRUPTIBLE);
++		return;
++	}
+ 	if (!__mutex_trylock_fast(lock))
++#else
 +	if (mutex_uses_pi(lock) || !__mutex_trylock_fast(lock))
++#endif
  		__mutex_lock_slowpath(lock);
  }
  EXPORT_SYMBOL(mutex_lock);
-@@ -743,6 +776,16 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
+@@ -743,6 +784,16 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
   */
  void __sched mutex_unlock(struct mutex *lock)
  {
@@ -223,7 +230,7 @@ index 860619016..e27e98a15 100644
  #ifndef CONFIG_DEBUG_LOCK_ALLOC
  	if (__mutex_unlock_fast(lock))
  		return;
-@@ -1106,6 +1149,21 @@ static int __sched
+@@ -1106,6 +1157,21 @@ static int __sched
  __mutex_lock(struct mutex *lock, long state, unsigned int subclass,
  	     struct lockdep_map *nest_lock, unsigned long ip)
  {
@@ -245,7 +252,7 @@ index 860619016..e27e98a15 100644
  	return __mutex_lock_common(lock, state, subclass, nest_lock, ip, NULL, false);
  }
  
-@@ -1155,8 +1213,7 @@ mutex_lock_io_nested(struct mutex *lock, unsigned int subclass)
+@@ -1155,8 +1221,7 @@ mutex_lock_io_nested(struct mutex *lock, unsigned int subclass)
  	might_sleep();
  
  	token = io_schedule_prepare();
@@ -255,7 +262,7 @@ index 860619016..e27e98a15 100644
  	io_schedule_finish(token);
  }
  EXPORT_SYMBOL_GPL(mutex_lock_io_nested);
-@@ -1313,7 +1370,7 @@ int __sched mutex_lock_interruptible(struct mutex *lock)
+@@ -1313,7 +1378,7 @@ int __sched mutex_lock_interruptible(struct mutex *lock)
  {
  	might_sleep();
  
@@ -264,7 +271,7 @@ index 860619016..e27e98a15 100644
  		return 0;
  
  	return __mutex_lock_interruptible_slowpath(lock);
-@@ -1337,7 +1394,7 @@ int __sched mutex_lock_killable(struct mutex *lock)
+@@ -1337,7 +1402,7 @@ int __sched mutex_lock_killable(struct mutex *lock)
  {
  	might_sleep();
  
@@ -273,7 +280,7 @@ index 860619016..e27e98a15 100644
  		return 0;
  
  	return __mutex_lock_killable_slowpath(lock);
-@@ -1421,7 +1478,12 @@ int __sched mutex_trylock(struct mutex *lock)
+@@ -1421,7 +1486,12 @@ int __sched mutex_trylock(struct mutex *lock)
  	DEBUG_LOCKS_WARN_ON(lock->magic != lock);
  #endif
  
