@@ -278,7 +278,7 @@ index 860619016..c6fe443f2 100644
  		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
  
 diff --git a/kernel/locking/rtmutex.c b/kernel/locking/rtmutex.c
-index 9cfe7f0aa..0cabc7ff1 100644
+index 9cfe7f0aa..2af0d06f5 100644
 --- a/kernel/locking/rtmutex.c
 +++ b/kernel/locking/rtmutex.c
 @@ -26,7 +26,9 @@
@@ -441,7 +441,7 @@ index 9cfe7f0aa..0cabc7ff1 100644
  		return 1;
  
  	return slowfn(lock);
-@@ -1457,25 +1475,46 @@ void rt_mutex_postunlock(struct wake_q_head *wake_q)
+@@ -1457,25 +1475,58 @@ void rt_mutex_postunlock(struct wake_q_head *wake_q)
  }
  
  static inline void
@@ -475,9 +475,21 @@ index 9cfe7f0aa..0cabc7ff1 100644
 +	return rt_mutex_fasttrylock(lock, RT_MUTEX_PI_TAG, rt_mutex_slowtrylock);
 +}
 +
++/* Keep the wake queue and its stack frame out of uncontended unlocks. */
++static noinline void __sched rt_mutex_unlock_pi_slowpath(struct rt_mutex *lock)
++{
++	DEFINE_WAKE_Q(wake_q);
++
++	if (rt_mutex_slowunlock(lock, &wake_q))
++		rt_mutex_postunlock(&wake_q);
++}
++
 +void __sched rt_mutex_unlock_nolockdep(struct rt_mutex *lock)
 +{
-+	rt_mutex_fastunlock(lock, RT_MUTEX_PI_TAG, rt_mutex_slowunlock);
++	if (likely(rt_mutex_cmpxchg_release(lock, current, NULL, RT_MUTEX_PI_TAG)))
++		return;
++
++	rt_mutex_unlock_pi_slowpath(lock);
 +}
 +#endif
 +
@@ -491,7 +503,7 @@ index 9cfe7f0aa..0cabc7ff1 100644
  }
  
  #ifdef CONFIG_DEBUG_LOCK_ALLOC
-@@ -1521,7 +1560,7 @@ int __sched rt_mutex_lock_interruptible(struct rt_mutex *lock)
+@@ -1521,7 +1572,7 @@ int __sched rt_mutex_lock_interruptible(struct rt_mutex *lock)
  	might_sleep();
  
  	mutex_acquire(&lock->dep_map, 0, 0, _RET_IP_);
@@ -500,7 +512,7 @@ index 9cfe7f0aa..0cabc7ff1 100644
  	if (ret)
  		mutex_release(&lock->dep_map, _RET_IP_);
  
-@@ -1591,7 +1630,7 @@ int __sched rt_mutex_trylock(struct rt_mutex *lock)
+@@ -1591,7 +1642,7 @@ int __sched rt_mutex_trylock(struct rt_mutex *lock)
  	if (WARN_ON_ONCE(in_irq() || in_nmi() || in_serving_softirq()))
  		return 0;
  
@@ -509,7 +521,7 @@ index 9cfe7f0aa..0cabc7ff1 100644
  	if (ret)
  		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
  
-@@ -1607,7 +1646,7 @@ EXPORT_SYMBOL_GPL(rt_mutex_trylock);
+@@ -1607,7 +1658,7 @@ EXPORT_SYMBOL_GPL(rt_mutex_trylock);
  void __sched rt_mutex_unlock(struct rt_mutex *lock)
  {
  	mutex_release(&lock->dep_map, _RET_IP_);
