@@ -260,7 +260,7 @@ index 62d215b2e..50e3610cd 100644
  		cxt.cur_ops->init();
  
 diff --git a/kernel/locking/mutex.c b/kernel/locking/mutex.c
-index 860619016..95c6d935b 100644
+index 860619016..f9a31d5af 100644
 --- a/kernel/locking/mutex.c
 +++ b/kernel/locking/mutex.c
 @@ -36,6 +36,32 @@
@@ -382,25 +382,35 @@ index 860619016..95c6d935b 100644
  	io_schedule_finish(token);
  }
  EXPORT_SYMBOL_GPL(mutex_lock_io_nested);
-@@ -1313,7 +1378,7 @@ int __sched mutex_lock_interruptible(struct mutex *lock)
+@@ -1313,7 +1378,13 @@ int __sched mutex_lock_interruptible(struct mutex *lock)
  {
  	might_sleep();
  
--	if (__mutex_trylock_fast(lock))
++#if defined(CONFIG_MUTEX_PI) && !defined(CONFIG_DEBUG_MUTEXES)
++	if (mutex_uses_pi(lock))
++		return rt_mutex_lock_nolockdep(&lock->pi_lock, TASK_INTERRUPTIBLE);
+ 	if (__mutex_trylock_fast(lock))
++#else
 +	if (!mutex_uses_pi(lock) && __mutex_trylock_fast(lock))
++#endif
  		return 0;
  
  	return __mutex_lock_interruptible_slowpath(lock);
-@@ -1337,7 +1402,7 @@ int __sched mutex_lock_killable(struct mutex *lock)
+@@ -1337,7 +1408,13 @@ int __sched mutex_lock_killable(struct mutex *lock)
  {
  	might_sleep();
  
--	if (__mutex_trylock_fast(lock))
++#if defined(CONFIG_MUTEX_PI) && !defined(CONFIG_DEBUG_MUTEXES)
++	if (mutex_uses_pi(lock))
++		return rt_mutex_lock_nolockdep(&lock->pi_lock, TASK_KILLABLE);
+ 	if (__mutex_trylock_fast(lock))
++#else
 +	if (!mutex_uses_pi(lock) && __mutex_trylock_fast(lock))
++#endif
  		return 0;
  
  	return __mutex_lock_killable_slowpath(lock);
-@@ -1421,7 +1486,12 @@ int __sched mutex_trylock(struct mutex *lock)
+@@ -1421,7 +1498,12 @@ int __sched mutex_trylock(struct mutex *lock)
  	DEBUG_LOCKS_WARN_ON(lock->magic != lock);
  #endif
  
