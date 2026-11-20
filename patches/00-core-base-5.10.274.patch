@@ -425,7 +425,7 @@ index 860619016..f9a31d5af 100644
  		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
  
 diff --git a/kernel/locking/rtmutex.c b/kernel/locking/rtmutex.c
-index 9cfe7f0aa..2af0d06f5 100644
+index 9cfe7f0aa..bcf738218 100644
 --- a/kernel/locking/rtmutex.c
 +++ b/kernel/locking/rtmutex.c
 @@ -26,7 +26,9 @@
@@ -439,24 +439,68 @@ index 9cfe7f0aa..2af0d06f5 100644
   *
   * owner	bit0
   * NULL		0	lock is free (fast acquire possible)
-@@ -49,10 +51,15 @@
+@@ -49,15 +51,32 @@
   * set this bit before looking at the lock.
   */
  
+-static void
+-rt_mutex_set_owner(struct rt_mutex *lock, struct task_struct *owner)
 +static inline unsigned long rt_mutex_owner_tag(struct rt_mutex *lock)
 +{
 +	return (unsigned long)READ_ONCE(lock->owner) & RT_MUTEX_PI_TAG;
 +}
 +
- static void
- rt_mutex_set_owner(struct rt_mutex *lock, struct task_struct *owner)
++static inline struct task_struct *
++rt_mutex_owner_encode(struct rt_mutex *lock, struct task_struct *owner)
  {
 -	unsigned long val = (unsigned long)owner;
 +	unsigned long val = (unsigned long)owner | rt_mutex_owner_tag(lock);
  
  	if (rt_mutex_has_waiters(lock))
  		val |= RT_MUTEX_HAS_WAITERS;
-@@ -141,8 +148,25 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
+ 
+-	WRITE_ONCE(lock->owner, (struct task_struct *)val);
++	return (struct task_struct *)val;
++}
++
++static inline void
++rt_mutex_set_owner(struct rt_mutex *lock, struct task_struct *owner)
++{
++	/* The previous owner may have released without taking wait_lock. */
++	xchg_acquire(&lock->owner, rt_mutex_owner_encode(lock, owner));
++}
++
++static inline void rt_mutex_clear_owner(struct rt_mutex *lock)
++{
++	WRITE_ONCE(lock->owner, rt_mutex_owner_encode(lock, NULL));
+ }
+ 
+ static inline void clear_rt_mutex_waiters(struct rt_mutex *lock)
+@@ -66,7 +85,7 @@ static inline void clear_rt_mutex_waiters(struct rt_mutex *lock)
+ 			((unsigned long)lock->owner & ~RT_MUTEX_HAS_WAITERS);
+ }
+ 
+-static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
++static void fixup_rt_mutex_waiters(struct rt_mutex *lock, bool acquire_lock)
+ {
+ 	unsigned long owner, *p = (unsigned long *) &lock->owner;
+ 
+@@ -132,8 +151,12 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
+ 	 * still set.
+ 	 */
+ 	owner = READ_ONCE(*p);
+-	if (owner & RT_MUTEX_HAS_WAITERS)
+-		WRITE_ONCE(*p, owner & ~RT_MUTEX_HAS_WAITERS);
++	if (owner & RT_MUTEX_HAS_WAITERS) {
++		if (acquire_lock)
++			xchg_acquire(p, owner & ~RT_MUTEX_HAS_WAITERS);
++		else
++			WRITE_ONCE(*p, owner & ~RT_MUTEX_HAS_WAITERS);
++	}
+ }
+ 
+ /*
+@@ -141,8 +164,25 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
   * set up.
   */
  #ifndef CONFIG_DEBUG_RT_MUTEXES
@@ -484,7 +528,17 @@ index 9cfe7f0aa..2af0d06f5 100644
  
  /*
   * Callers must hold the ->wait_lock -- which is the whole purpose as we force
-@@ -170,6 +194,7 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
+@@ -157,6 +197,9 @@ static inline void mark_rt_mutex_waiters(struct rt_mutex *lock)
+ 		owner = *p;
+ 	} while (cmpxchg_relaxed(p, owner,
+ 				 owner | RT_MUTEX_HAS_WAITERS) != owner);
++
++	/* Order the successful waiter-bit RMW, not each failed attempt. */
++	smp_mb__after_atomic();
+ }
+ 
+ /*
+@@ -170,6 +213,7 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
  	__releases(lock->wait_lock)
  {
  	struct task_struct *owner = rt_mutex_owner(lock);
@@ -492,7 +546,7 @@ index 9cfe7f0aa..2af0d06f5 100644
  
  	clear_rt_mutex_waiters(lock);
  	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
-@@ -197,12 +222,12 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
+@@ -197,12 +241,12 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
  	 *					lock(wait_lock);
  	 *					acquire(lock);
  	 */
@@ -508,16 +562,16 @@ index 9cfe7f0aa..2af0d06f5 100644
  
  static inline void mark_rt_mutex_waiters(struct rt_mutex *lock)
  {
-@@ -217,7 +242,7 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
+@@ -217,7 +261,7 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
  					unsigned long flags)
  	__releases(lock->wait_lock)
  {
 -	lock->owner = NULL;
-+	rt_mutex_set_owner(lock, NULL);
++	rt_mutex_clear_owner(lock);
  	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
  	return true;
  }
-@@ -1039,7 +1064,7 @@ static void mark_wakeup_next_waiter(struct wake_q_head *wake_q,
+@@ -1039,7 +1083,7 @@ static void mark_wakeup_next_waiter(struct wake_q_head *wake_q,
  	 * slow path making sure no task of lower priority than
  	 * the top waiter can steal this lock.
  	 */
@@ -526,7 +580,7 @@ index 9cfe7f0aa..2af0d06f5 100644
  
  	/*
  	 * We deboosted before waking the top waiter task such that we don't
-@@ -1179,19 +1204,12 @@ __rt_mutex_slowlock(struct rt_mutex *lock, int state,
+@@ -1179,19 +1223,12 @@ __rt_mutex_slowlock(struct rt_mutex *lock, int state,
  		if (try_to_take_rt_mutex(lock, current, waiter))
  			break;
  
@@ -552,7 +606,25 @@ index 9cfe7f0aa..2af0d06f5 100644
  
  		raw_spin_unlock_irq(&lock->wait_lock);
  
-@@ -1409,12 +1427,12 @@ static bool __sched rt_mutex_slowunlock(struct rt_mutex *lock,
+@@ -1281,7 +1318,7 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
+ 	 * try_to_take_rt_mutex() sets the waiter bit
+ 	 * unconditionally. We might have to fix that up.
+ 	 */
+-	fixup_rt_mutex_waiters(lock);
++	fixup_rt_mutex_waiters(lock, true);
+ 
+ 	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
+ 
+@@ -1302,7 +1339,7 @@ static inline int __rt_mutex_slowtrylock(struct rt_mutex *lock)
+ 	 * try_to_take_rt_mutex() sets the lock waiters bit
+ 	 * unconditionally. Clean this up.
+ 	 */
+-	fixup_rt_mutex_waiters(lock);
++	fixup_rt_mutex_waiters(lock, true);
+ 
+ 	return ret;
+ }
+@@ -1409,12 +1446,12 @@ static bool __sched rt_mutex_slowunlock(struct rt_mutex *lock,
   * architecture does not support cmpxchg or when debugging is enabled.
   */
  static inline int
@@ -567,7 +639,7 @@ index 9cfe7f0aa..2af0d06f5 100644
  		return 0;
  
  	return slowfn(lock, state, NULL, RT_MUTEX_MIN_CHAINWALK);
-@@ -1429,17 +1447,17 @@ rt_mutex_timed_fastlock(struct rt_mutex *lock, int state,
+@@ -1429,17 +1466,17 @@ rt_mutex_timed_fastlock(struct rt_mutex *lock, int state,
  				      enum rtmutex_chainwalk chwalk))
  {
  	if (chwalk == RT_MUTEX_MIN_CHAINWALK &&
@@ -588,7 +660,7 @@ index 9cfe7f0aa..2af0d06f5 100644
  		return 1;
  
  	return slowfn(lock);
-@@ -1457,25 +1475,58 @@ void rt_mutex_postunlock(struct wake_q_head *wake_q)
+@@ -1457,25 +1494,58 @@ void rt_mutex_postunlock(struct wake_q_head *wake_q)
  }
  
  static inline void
@@ -650,7 +722,7 @@ index 9cfe7f0aa..2af0d06f5 100644
  }
  
  #ifdef CONFIG_DEBUG_LOCK_ALLOC
-@@ -1521,7 +1572,7 @@ int __sched rt_mutex_lock_interruptible(struct rt_mutex *lock)
+@@ -1521,7 +1591,7 @@ int __sched rt_mutex_lock_interruptible(struct rt_mutex *lock)
  	might_sleep();
  
  	mutex_acquire(&lock->dep_map, 0, 0, _RET_IP_);
@@ -659,7 +731,7 @@ index 9cfe7f0aa..2af0d06f5 100644
  	if (ret)
  		mutex_release(&lock->dep_map, _RET_IP_);
  
-@@ -1591,7 +1642,7 @@ int __sched rt_mutex_trylock(struct rt_mutex *lock)
+@@ -1591,7 +1661,7 @@ int __sched rt_mutex_trylock(struct rt_mutex *lock)
  	if (WARN_ON_ONCE(in_irq() || in_nmi() || in_serving_softirq()))
  		return 0;
  
@@ -668,7 +740,7 @@ index 9cfe7f0aa..2af0d06f5 100644
  	if (ret)
  		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
  
-@@ -1607,7 +1658,7 @@ EXPORT_SYMBOL_GPL(rt_mutex_trylock);
+@@ -1607,7 +1677,7 @@ EXPORT_SYMBOL_GPL(rt_mutex_trylock);
  void __sched rt_mutex_unlock(struct rt_mutex *lock)
  {
  	mutex_release(&lock->dep_map, _RET_IP_);
@@ -676,6 +748,33 @@ index 9cfe7f0aa..2af0d06f5 100644
 +	rt_mutex_fastunlock(lock, 0, rt_mutex_slowunlock);
  }
  EXPORT_SYMBOL_GPL(rt_mutex_unlock);
+ 
+@@ -1727,7 +1797,7 @@ void rt_mutex_init_proxy_locked(struct rt_mutex *lock,
+ void rt_mutex_proxy_unlock(struct rt_mutex *lock)
+ {
+ 	debug_rt_mutex_proxy_unlock(lock);
+-	rt_mutex_set_owner(lock, NULL);
++	rt_mutex_clear_owner(lock);
+ }
+ 
+ /**
+@@ -1864,7 +1934,7 @@ int rt_mutex_wait_proxy_lock(struct rt_mutex *lock,
+ 	 * try_to_take_rt_mutex() sets the waiter bit unconditionally. We might
+ 	 * have to fix that up.
+ 	 */
+-	fixup_rt_mutex_waiters(lock);
++	fixup_rt_mutex_waiters(lock, true);
+ 	raw_spin_unlock_irq(&lock->wait_lock);
+ 
+ 	return ret;
+@@ -1920,7 +1990,7 @@ bool rt_mutex_cleanup_proxy_lock(struct rt_mutex *lock,
+ 	 * try_to_take_rt_mutex() sets the waiter bit unconditionally. We might
+ 	 * have to fix that up.
+ 	 */
+-	fixup_rt_mutex_waiters(lock);
++	fixup_rt_mutex_waiters(lock, false);
+ 
+ 	raw_spin_unlock_irq(&lock->wait_lock);
  
 diff --git a/kernel/locking/rtmutex_common.h b/kernel/locking/rtmutex_common.h
 index ca6fb4890..51b6c9ec8 100644
