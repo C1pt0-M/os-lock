@@ -64,14 +64,14 @@ index bc20db59f..432333f42 100644
   * mutex_is_locked - is the mutex locked
   * @lock: the mutex to be queried
 diff --git a/include/linux/rtmutex.h b/include/linux/rtmutex.h
-index 6fd615a0e..aa0827bdc 100644
+index 6fd615a0e..41e0f9977 100644
 --- a/include/linux/rtmutex.h
 +++ b/include/linux/rtmutex.h
 @@ -27,10 +27,23 @@ extern int max_lock_depth; /* for sysctl */
   *              caches top-waiter (leftmost node).
   * @owner:	the mutex owner
   */
-+#if defined(CONFIG_MUTEX_PI) || defined(CONFIG_RWSEM_PI)
++#if defined(CONFIG_MUTEX_PI) || defined(CONFIG_RWSEM_PI) || defined(CONFIG_RWLOCK_PI)
 +/* Immutable for a published lock; does not mean the lock is held. */
 +#define RT_MUTEX_PI_TAG		8UL
 +#else
@@ -274,6 +274,18 @@ index 3de8fd118..f3825e7ef 100644
  config RWSEM_SPIN_ON_OWNER
         def_bool y
         depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW
+diff --git a/kernel/locking/Makefile b/kernel/locking/Makefile
+index 6d11cfb9b..52a98d974 100644
+--- a/kernel/locking/Makefile
++++ b/kernel/locking/Makefile
+@@ -32,3 +32,7 @@ obj-$(CONFIG_QUEUED_RWLOCKS) += qrwlock.o
+ obj-$(CONFIG_LOCK_TORTURE_TEST) += locktorture.o
+ obj-$(CONFIG_WW_MUTEX_SELFTEST) += test-ww_mutex.o
+ obj-$(CONFIG_LOCK_EVENT_COUNTS) += lock_events.o
++
++ifneq ($(filter y,$(CONFIG_RWSEM_PI) $(CONFIG_RWLOCK_PI)),)
++obj-y += rwbase_pi.o
++endif
 diff --git a/kernel/locking/locktorture.c b/kernel/locking/locktorture.c
 index 62d215b2e..50e3610cd 100644
 --- a/kernel/locking/locktorture.c
@@ -560,7 +572,7 @@ index 860619016..f9a31d5af 100644
  		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
  
 diff --git a/kernel/locking/rtmutex.c b/kernel/locking/rtmutex.c
-index 9cfe7f0aa..34294f954 100644
+index 9cfe7f0aa..7863d8283 100644
 --- a/kernel/locking/rtmutex.c
 +++ b/kernel/locking/rtmutex.c
 @@ -26,7 +26,9 @@
@@ -882,7 +894,7 @@ index 9cfe7f0aa..34294f954 100644
  		rt_mutex_postunlock(&wake_q);
  }
  
-+#ifdef CONFIG_RWSEM_PI
++#if defined(CONFIG_RWSEM_PI) || defined(CONFIG_RWLOCK_PI)
 +/* Caller retains wait_lock to publish its read count before releasing the gate. */
 +int __sched rt_mutex_lock_locked_nolockdep(struct rt_mutex *lock, int state)
 +{
@@ -1000,7 +1012,7 @@ index 9cfe7f0aa..34294f954 100644
  	raw_spin_unlock_irq(&lock->wait_lock);
  
 diff --git a/kernel/locking/rtmutex_common.h b/kernel/locking/rtmutex_common.h
-index ca6fb4890..2801c13d6 100644
+index ca6fb4890..ee248531a 100644
 --- a/kernel/locking/rtmutex_common.h
 +++ b/kernel/locking/rtmutex_common.h
 @@ -109,7 +109,7 @@ static inline struct task_struct *rt_mutex_owner(struct rt_mutex *lock)
@@ -1022,28 +1034,190 @@ index ca6fb4890..2801c13d6 100644
 +int rt_mutex_trylock_nolockdep(struct rt_mutex *lock);
 +void rt_mutex_unlock_nolockdep(struct rt_mutex *lock);
 +#endif
-+#ifdef CONFIG_RWSEM_PI
++#if defined(CONFIG_RWSEM_PI) || defined(CONFIG_RWLOCK_PI)
 +int rt_mutex_lock_locked_nolockdep(struct rt_mutex *lock, int state);
 +#endif
 +
  /*
   * PI-futex support (proxy locking functions, etc.):
   */
+diff --git a/kernel/locking/rwbase_pi.c b/kernel/locking/rwbase_pi.c
+new file mode 100644
+index 000000000..a670ad71a
+--- /dev/null
++++ b/kernel/locking/rwbase_pi.c
+@@ -0,0 +1,135 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/sched.h>
++#include <linux/sched/debug.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/wake_q.h>
++#include "rtmutex_common.h"
++#include "rwbase_pi.h"
++
++bool rwbase_pi_read_trylock(atomic_t *readers, struct rt_mutex *gate)
++{
++	int count = atomic_read(readers);
++
++	while (count < 0) {
++		if (likely(atomic_try_cmpxchg_acquire(readers, &count,
++						     count + 1)))
++			return true;
++	}
++	return false;
++}
++
++static noinline int __sched rwbase_pi_read_slowlock(atomic_t *readers, struct rt_mutex *gate,
++						   int state)
++{
++	int ret;
++
++	raw_spin_lock_irq(&gate->wait_lock);
++	ret = rt_mutex_lock_locked_nolockdep(gate, state);
++	if (!ret)
++		atomic_inc(readers);
++	raw_spin_unlock_irq(&gate->wait_lock);
++	if (!ret)
++		rt_mutex_unlock_nolockdep(gate);
++	return ret;
++}
++
++int __sched rwbase_pi_read_lock(atomic_t *readers, struct rt_mutex *gate, int state)
++{
++	if (likely(rwbase_pi_read_trylock(readers, gate)))
++		return 0;
++	return rwbase_pi_read_slowlock(readers, gate, state);
++}
++
++static noinline void rwbase_pi_wake_writer(atomic_t *readers, struct rt_mutex *gate)
++{
++	unsigned long flags;
++	DEFINE_WAKE_Q(wake_q);
++
++	raw_spin_lock_irqsave(&gate->wait_lock, flags);
++	/* A writer may have already finished the drain or rolled it back. */
++	if (!atomic_read(readers))
++		wake_q_add(&wake_q, rt_mutex_owner(gate));
++	raw_spin_unlock_irqrestore(&gate->wait_lock, flags);
++	wake_up_q(&wake_q);
++}
++
++void rwbase_pi_read_unlock(atomic_t *readers, struct rt_mutex *gate)
++{
++	/* Publish this reader's critical section, including the last exit. */
++	if (unlikely(atomic_dec_and_test(readers)))
++		rwbase_pi_wake_writer(readers, gate);
++}
++
++static bool rwbase_pi_finish_drain(atomic_t *readers)
++{
++	if (atomic_read_acquire(readers))
++		return false;
++	atomic_set(readers, RWBASE_PI_WRITER_BIAS);
++	return true;
++}
++
++static void rwbase_pi_reopen(atomic_t *readers, int delta)
++{
++	/* Preserve concurrent reader exits; publish to fast-path readers. */
++	atomic_add_return_release(delta, readers);
++}
++
++int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state)
++{
++	int ret;
++
++	ret = rt_mutex_lock_nolockdep(gate, state);
++	if (ret)
++		return ret;
++
++	raw_spin_lock_irq(&gate->wait_lock);
++	(void)atomic_sub_return(RWBASE_PI_READER_BIAS, readers);
++	for (;;) {
++		set_current_state(state);
++		if (rwbase_pi_finish_drain(readers)) {
++			__set_current_state(TASK_RUNNING);
++			raw_spin_unlock_irq(&gate->wait_lock);
++			return 0;
++		}
++		if (signal_pending_state(state, current))
++			break;
++		raw_spin_unlock_irq(&gate->wait_lock);
++		schedule();
++		raw_spin_lock_irq(&gate->wait_lock);
++	}
++	__set_current_state(TASK_RUNNING);
++	rwbase_pi_reopen(readers, RWBASE_PI_READER_BIAS);
++	raw_spin_unlock_irq(&gate->wait_lock);
++	rt_mutex_unlock_nolockdep(gate);
++	return -EINTR;
++}
++
++bool rwbase_pi_write_trylock(atomic_t *readers, struct rt_mutex *gate)
++{
++	unsigned long flags;
++	bool locked;
++
++	if (!rt_mutex_trylock_nolockdep(gate))
++		return false;
++	raw_spin_lock_irqsave(&gate->wait_lock, flags);
++	(void)atomic_sub_return(RWBASE_PI_READER_BIAS, readers);
++	locked = rwbase_pi_finish_drain(readers);
++	if (!locked)
++		rwbase_pi_reopen(readers, RWBASE_PI_READER_BIAS);
++	raw_spin_unlock_irqrestore(&gate->wait_lock, flags);
++	if (!locked)
++		rt_mutex_unlock_nolockdep(gate);
++	return locked;
++}
++
++void rwbase_pi_write_release(atomic_t *readers, struct rt_mutex *gate, bool downgrade)
++{
++	unsigned long flags;
++	int delta = (int)((unsigned int)RWBASE_PI_READER_BIAS -
++			  RWBASE_PI_WRITER_BIAS + downgrade);
++
++	raw_spin_lock_irqsave(&gate->wait_lock, flags);
++	rwbase_pi_reopen(readers, delta);
++	raw_spin_unlock_irqrestore(&gate->wait_lock, flags);
++	rt_mutex_unlock_nolockdep(gate);
++}
+diff --git a/kernel/locking/rwbase_pi.h b/kernel/locking/rwbase_pi.h
+new file mode 100644
+index 000000000..6892f0fa1
+--- /dev/null
++++ b/kernel/locking/rwbase_pi.h
+@@ -0,0 +1,14 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _KERNEL_LOCKING_RWBASE_PI_H
++#define _KERNEL_LOCKING_RWBASE_PI_H
++#include <linux/atomic.h>
++#include <linux/rtmutex.h>
++#define RWBASE_PI_READER_BIAS (-2147483647 - 1)
++#define RWBASE_PI_WRITER_BIAS (1 << 30)
++bool rwbase_pi_read_trylock(atomic_t *readers, struct rt_mutex *gate);
++int rwbase_pi_read_lock(atomic_t *readers, struct rt_mutex *gate, int state);
++void rwbase_pi_read_unlock(atomic_t *readers, struct rt_mutex *gate);
++int rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state);
++bool rwbase_pi_write_trylock(atomic_t *readers, struct rt_mutex *gate);
++void rwbase_pi_write_release(atomic_t *readers, struct rt_mutex *gate, bool downgrade);
++#endif
 diff --git a/kernel/locking/rwsem.c b/kernel/locking/rwsem.c
-index cc5cc889b..72c1fb0ff 100644
+index cc5cc889b..243a58ed8 100644
 --- a/kernel/locking/rwsem.c
 +++ b/kernel/locking/rwsem.c
-@@ -29,6 +29,9 @@
+@@ -29,6 +29,10 @@
  #include <linux/atomic.h>
  
  #include "lock_events.h"
 +#ifdef CONFIG_RWSEM_PI
 +#include "rtmutex_common.h"
++#include "rwbase_pi.h"
 +#endif
  
  /*
   * The least significant 3 bits of the owner value has the following
-@@ -1332,11 +1335,191 @@ static struct rw_semaphore *rwsem_downgrade_wake(struct rw_semaphore *sem)
+@@ -1332,11 +1336,90 @@ static struct rw_semaphore *rwsem_downgrade_wake(struct rw_semaphore *sem)
  	return sem;
  }
  
@@ -1081,144 +1255,43 @@ index cc5cc889b..72c1fb0ff 100644
 +
 +static inline bool rwsem_pi_read_trylock(struct rw_semaphore *sem)
 +{
-+	int count = atomic_read(&sem->pi.readers);
-+
 +	rwsem_pi_check_magic(sem);
-+	while (count < 0) {
-+		if (likely(atomic_try_cmpxchg_acquire(&sem->pi.readers, &count,
-+						     count + 1)))
-+			return true;
-+	}
-+	return false;
++	return rwbase_pi_read_trylock(&sem->pi.readers, &sem->pi.gate);
 +}
 +
-+static noinline int __sched rwsem_pi_read_slowlock(struct rw_semaphore *sem,
-+						   int state)
++static inline int rwsem_pi_read_lock(struct rw_semaphore *sem, int state)
 +{
-+	struct rt_mutex *gate = &sem->pi.gate;
-+	int ret;
-+
-+	raw_spin_lock_irq(&gate->wait_lock);
-+	ret = rt_mutex_lock_locked_nolockdep(gate, state);
-+	if (!ret)
-+		atomic_inc(&sem->pi.readers);
-+	raw_spin_unlock_irq(&gate->wait_lock);
-+	if (!ret)
-+		rt_mutex_unlock_nolockdep(gate);
-+	return ret;
-+}
-+
-+static int __sched rwsem_pi_read_lock(struct rw_semaphore *sem, int state)
-+{
-+	if (likely(rwsem_pi_read_trylock(sem)))
-+		return 0;
-+	return rwsem_pi_read_slowlock(sem, state);
-+}
-+
-+static noinline void rwsem_pi_wake_writer(struct rw_semaphore *sem)
-+{
-+	struct rt_mutex *gate = &sem->pi.gate;
-+	unsigned long flags;
-+	DEFINE_WAKE_Q(wake_q);
-+
-+	raw_spin_lock_irqsave(&gate->wait_lock, flags);
-+	/* A writer may have already finished the drain or rolled it back. */
-+	if (!atomic_read(&sem->pi.readers))
-+		wake_q_add(&wake_q, rt_mutex_owner(gate));
-+	raw_spin_unlock_irqrestore(&gate->wait_lock, flags);
-+	wake_up_q(&wake_q);
++	rwsem_pi_check_magic(sem);
++	return rwbase_pi_read_lock(&sem->pi.readers, &sem->pi.gate, state);
 +}
 +
 +static inline void rwsem_pi_read_unlock(struct rw_semaphore *sem)
 +{
 +	rwsem_pi_check_magic(sem);
-+	/* Publish this reader's critical section, including the last exit. */
-+	if (unlikely(atomic_dec_and_test(&sem->pi.readers)))
-+		rwsem_pi_wake_writer(sem);
++	rwbase_pi_read_unlock(&sem->pi.readers, &sem->pi.gate);
 +}
 +
-+static bool rwsem_pi_finish_drain(struct rw_semaphore *sem)
++static inline int rwsem_pi_write_lock(struct rw_semaphore *sem, int state)
 +{
-+	if (atomic_read_acquire(&sem->pi.readers))
-+		return false;
-+	atomic_set(&sem->pi.readers, RWSEM_PI_WRITER_BIAS);
-+	return true;
-+}
-+
-+static void rwsem_pi_reopen(struct rw_semaphore *sem, int delta)
-+{
-+	/* Preserve concurrent reader exits; publish to fast-path readers. */
-+	atomic_add_return_release(delta, &sem->pi.readers);
-+}
-+
-+static int __sched rwsem_pi_write_lock(struct rw_semaphore *sem, int state)
-+{
-+	struct rt_mutex *gate = &sem->pi.gate;
-+	int ret;
-+
 +	rwsem_pi_check_magic(sem);
-+	ret = rt_mutex_lock_nolockdep(gate, state);
-+	if (ret)
-+		return ret;
-+
-+	raw_spin_lock_irq(&gate->wait_lock);
-+	(void)atomic_sub_return(RWSEM_PI_READER_BIAS, &sem->pi.readers);
-+	for (;;) {
-+		set_current_state(state);
-+		if (rwsem_pi_finish_drain(sem)) {
-+			__set_current_state(TASK_RUNNING);
-+			raw_spin_unlock_irq(&gate->wait_lock);
-+			return 0;
-+		}
-+		if (signal_pending_state(state, current))
-+			break;
-+		raw_spin_unlock_irq(&gate->wait_lock);
-+		schedule();
-+		raw_spin_lock_irq(&gate->wait_lock);
-+	}
-+	__set_current_state(TASK_RUNNING);
-+	rwsem_pi_reopen(sem, RWSEM_PI_READER_BIAS);
-+	raw_spin_unlock_irq(&gate->wait_lock);
-+	rt_mutex_unlock_nolockdep(gate);
-+	return -EINTR;
++	return rwbase_pi_write_lock(&sem->pi.readers, &sem->pi.gate, state);
 +}
 +
-+static bool rwsem_pi_write_trylock(struct rw_semaphore *sem)
++static inline bool rwsem_pi_write_trylock(struct rw_semaphore *sem)
 +{
-+	struct rt_mutex *gate = &sem->pi.gate;
-+	unsigned long flags;
-+	bool locked;
-+
 +	rwsem_pi_check_magic(sem);
-+	if (!rt_mutex_trylock_nolockdep(gate))
-+		return false;
-+	raw_spin_lock_irqsave(&gate->wait_lock, flags);
-+	(void)atomic_sub_return(RWSEM_PI_READER_BIAS, &sem->pi.readers);
-+	locked = rwsem_pi_finish_drain(sem);
-+	if (!locked)
-+		rwsem_pi_reopen(sem, RWSEM_PI_READER_BIAS);
-+	raw_spin_unlock_irqrestore(&gate->wait_lock, flags);
-+	if (!locked)
-+		rt_mutex_unlock_nolockdep(gate);
-+	return locked;
++	return rwbase_pi_write_trylock(&sem->pi.readers, &sem->pi.gate);
 +}
 +
-+static void rwsem_pi_write_release(struct rw_semaphore *sem, bool downgrade)
++static inline void rwsem_pi_write_release(struct rw_semaphore *sem, bool downgrade)
 +{
-+	struct rt_mutex *gate = &sem->pi.gate;
-+	unsigned long flags;
-+	int delta = (int)((unsigned int)RWSEM_PI_READER_BIAS -
-+			  RWSEM_PI_WRITER_BIAS + downgrade);
-+
 +	rwsem_pi_check_magic(sem);
 +#ifdef CONFIG_DEBUG_RWSEMS
-+	DEBUG_LOCKS_WARN_ON(rt_mutex_owner(gate) != current);
++	DEBUG_LOCKS_WARN_ON(rt_mutex_owner(&sem->pi.gate) != current);
 +#endif
-+	raw_spin_lock_irqsave(&gate->wait_lock, flags);
-+	rwsem_pi_reopen(sem, delta);
-+	raw_spin_unlock_irqrestore(&gate->wait_lock, flags);
-+	rt_mutex_unlock_nolockdep(gate);
++	rwbase_pi_write_release(&sem->pi.readers, &sem->pi.gate, downgrade);
 +}
++
 +#endif /* CONFIG_RWSEM_PI */
 +
  /*
@@ -1235,7 +1308,7 @@ index cc5cc889b..72c1fb0ff 100644
  	if (!rwsem_read_trylock(sem)) {
  		rwsem_down_read_slowpath(sem, TASK_UNINTERRUPTIBLE);
  		DEBUG_RWSEMS_WARN_ON(!is_rwsem_reader_owned(sem), sem);
-@@ -1347,6 +1530,10 @@ static inline void __down_read(struct rw_semaphore *sem)
+@@ -1347,6 +1430,10 @@ static inline void __down_read(struct rw_semaphore *sem)
  
  static inline int __down_read_interruptible(struct rw_semaphore *sem)
  {
@@ -1246,7 +1319,7 @@ index cc5cc889b..72c1fb0ff 100644
  	if (!rwsem_read_trylock(sem)) {
  		if (IS_ERR(rwsem_down_read_slowpath(sem, TASK_INTERRUPTIBLE)))
  			return -EINTR;
-@@ -1359,6 +1546,10 @@ static inline int __down_read_interruptible(struct rw_semaphore *sem)
+@@ -1359,6 +1446,10 @@ static inline int __down_read_interruptible(struct rw_semaphore *sem)
  
  static inline int __down_read_killable(struct rw_semaphore *sem)
  {
@@ -1257,7 +1330,7 @@ index cc5cc889b..72c1fb0ff 100644
  	if (!rwsem_read_trylock(sem)) {
  		if (IS_ERR(rwsem_down_read_slowpath(sem, TASK_KILLABLE)))
  			return -EINTR;
-@@ -1373,6 +1564,10 @@ static inline int __down_read_trylock(struct rw_semaphore *sem)
+@@ -1373,6 +1464,10 @@ static inline int __down_read_trylock(struct rw_semaphore *sem)
  {
  	long tmp;
  
@@ -1268,7 +1341,7 @@ index cc5cc889b..72c1fb0ff 100644
  	DEBUG_RWSEMS_WARN_ON(sem->magic != sem, sem);
  
  	/*
-@@ -1396,6 +1591,12 @@ static inline void __down_write(struct rw_semaphore *sem)
+@@ -1396,6 +1491,12 @@ static inline void __down_write(struct rw_semaphore *sem)
  {
  	long tmp = RWSEM_UNLOCKED_VALUE;
  
@@ -1281,7 +1354,7 @@ index cc5cc889b..72c1fb0ff 100644
  	if (unlikely(!atomic_long_try_cmpxchg_acquire(&sem->count, &tmp,
  						      RWSEM_WRITER_LOCKED)))
  		rwsem_down_write_slowpath(sem, TASK_UNINTERRUPTIBLE);
-@@ -1407,6 +1608,10 @@ static inline int __down_write_killable(struct rw_semaphore *sem)
+@@ -1407,6 +1508,10 @@ static inline int __down_write_killable(struct rw_semaphore *sem)
  {
  	long tmp = RWSEM_UNLOCKED_VALUE;
  
@@ -1292,7 +1365,7 @@ index cc5cc889b..72c1fb0ff 100644
  	if (unlikely(!atomic_long_try_cmpxchg_acquire(&sem->count, &tmp,
  						      RWSEM_WRITER_LOCKED))) {
  		if (IS_ERR(rwsem_down_write_slowpath(sem, TASK_KILLABLE)))
-@@ -1421,6 +1626,10 @@ static inline int __down_write_trylock(struct rw_semaphore *sem)
+@@ -1421,6 +1526,10 @@ static inline int __down_write_trylock(struct rw_semaphore *sem)
  {
  	long tmp;
  
@@ -1303,7 +1376,7 @@ index cc5cc889b..72c1fb0ff 100644
  	DEBUG_RWSEMS_WARN_ON(sem->magic != sem, sem);
  
  	tmp  = RWSEM_UNLOCKED_VALUE;
-@@ -1439,6 +1648,12 @@ static inline void __up_read(struct rw_semaphore *sem)
+@@ -1439,6 +1548,12 @@ static inline void __up_read(struct rw_semaphore *sem)
  {
  	long tmp;
  
@@ -1316,7 +1389,7 @@ index cc5cc889b..72c1fb0ff 100644
  	DEBUG_RWSEMS_WARN_ON(sem->magic != sem, sem);
  	DEBUG_RWSEMS_WARN_ON(!is_rwsem_reader_owned(sem), sem);
  
-@@ -1459,6 +1674,12 @@ static inline void __up_write(struct rw_semaphore *sem)
+@@ -1459,6 +1574,12 @@ static inline void __up_write(struct rw_semaphore *sem)
  {
  	long tmp;
  
@@ -1329,7 +1402,7 @@ index cc5cc889b..72c1fb0ff 100644
  	DEBUG_RWSEMS_WARN_ON(sem->magic != sem, sem);
  	/*
  	 * sem->owner may differ from current if the ownership is transferred
-@@ -1480,6 +1701,12 @@ static inline void __downgrade_write(struct rw_semaphore *sem)
+@@ -1480,6 +1601,12 @@ static inline void __downgrade_write(struct rw_semaphore *sem)
  {
  	long tmp;
  
@@ -1342,7 +1415,7 @@ index cc5cc889b..72c1fb0ff 100644
  	/*
  	 * When downgrading from exclusive to shared ownership,
  	 * anything inside the write-locked region cannot leak
-@@ -1653,14 +1880,6 @@ void _down_write_nest_lock(struct rw_semaphore *sem, struct lockdep_map *nest)
+@@ -1653,14 +1780,6 @@ void _down_write_nest_lock(struct rw_semaphore *sem, struct lockdep_map *nest)
  }
  EXPORT_SYMBOL(_down_write_nest_lock);
  
@@ -1357,7 +1430,7 @@ index cc5cc889b..72c1fb0ff 100644
  void down_write_nested(struct rw_semaphore *sem, int subclass)
  {
  	might_sleep();
-@@ -1684,11 +1903,33 @@ int __sched down_write_killable_nested(struct rw_semaphore *sem, int subclass)
+@@ -1684,11 +1803,33 @@ int __sched down_write_killable_nested(struct rw_semaphore *sem, int subclass)
  }
  EXPORT_SYMBOL(down_write_killable_nested);
  
