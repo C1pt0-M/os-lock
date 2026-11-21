@@ -119,6 +119,70 @@ index 6fd615a0e..41e0f9977 100644
  }
  
  extern void __rt_mutex_init(struct rt_mutex *lock, const char *name, struct lock_class_key *key);
+diff --git a/include/linux/rwlock_pi.h b/include/linux/rwlock_pi.h
+new file mode 100644
+index 000000000..13db26038
+--- /dev/null
++++ b/include/linux/rwlock_pi.h
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_RWLOCK_PI_H
++#define _LINUX_RWLOCK_PI_H
++
++#include <linux/spinlock.h>
++
++#ifdef CONFIG_RWLOCK_PI
++#include <linux/rtmutex.h>
++
++/* Task context only. No recursive readers, upgrades or CPU pinning. */
++typedef struct {
++	atomic_t readers;
++	struct rt_mutex gate;
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	struct lockdep_map dep_map;
++#endif
++} rwlock_pi_t;
++
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++#define __RWLOCK_PI_MAP(lockname) \
++	.dep_map = { .name = #lockname, .wait_type_inner = LD_WAIT_SLEEP },
++#else
++#define __RWLOCK_PI_MAP(lockname)
++#endif
++
++#define __RWLOCK_PI_UNLOCKED(lockname) { \
++	.readers = ATOMIC_INIT(-2147483647 - 1), \
++	.gate = __RT_MUTEX_INITIALIZER_TAG(lockname.gate, RT_MUTEX_PI_TAG), \
++	__RWLOCK_PI_MAP(lockname) \
++}
++#define DEFINE_RWLOCK_PI(name) rwlock_pi_t name = __RWLOCK_PI_UNLOCKED(name)
++
++void __rwlock_init_pi(rwlock_pi_t *lock, const char *name,
++		      struct lock_class_key *key);
++#define rwlock_init_pi(lock) do { \
++	static struct lock_class_key __key; \
++	__rwlock_init_pi((lock), #lock, &__key); \
++} while (0)
++
++void pi_read_lock(rwlock_pi_t *lock);
++void pi_write_lock(rwlock_pi_t *lock);
++int pi_read_trylock(rwlock_pi_t *lock);
++int pi_write_trylock(rwlock_pi_t *lock);
++void pi_read_unlock(rwlock_pi_t *lock);
++void pi_write_unlock(rwlock_pi_t *lock);
++#else
++typedef rwlock_t rwlock_pi_t;
++#define __RWLOCK_PI_UNLOCKED(name) __RW_LOCK_UNLOCKED(name)
++#define DEFINE_RWLOCK_PI(name) DEFINE_RWLOCK(name)
++#define rwlock_init_pi(lock) rwlock_init(lock)
++#define pi_read_lock(lock) read_lock(lock)
++#define pi_write_lock(lock) write_lock(lock)
++#define pi_read_trylock(lock) read_trylock(lock)
++#define pi_write_trylock(lock) write_trylock(lock)
++#define pi_read_unlock(lock) read_unlock(lock)
++#define pi_write_unlock(lock) write_unlock(lock)
++#endif
++#endif
 diff --git a/include/linux/rwsem.h b/include/linux/rwsem.h
 index debdd9c3a..2f10053af 100644
 --- a/include/linux/rwsem.h
@@ -245,10 +309,10 @@ index debdd9c3a..2f10053af 100644
  # define up_read_non_owner(sem)			up_read(sem)
  #endif
 diff --git a/kernel/Kconfig.locks b/kernel/Kconfig.locks
-index 3de8fd118..f3825e7ef 100644
+index 3de8fd118..f6a674db3 100644
 --- a/kernel/Kconfig.locks
 +++ b/kernel/Kconfig.locks
-@@ -228,6 +228,25 @@ config MUTEX_SPIN_ON_OWNER
+@@ -228,6 +228,37 @@ config MUTEX_SPIN_ON_OWNER
  	def_bool y
  	depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW
  
@@ -271,14 +335,26 @@ index 3de8fd118..f3825e7ef 100644
 +	  must not use non-owner read operations. All other rwsems continue
 +	  to use the native implementation.
 +
++config RWLOCK_PI
++	bool "Task-context opt-in PI reader/writer locks"
++	default n
++	depends on RT_MUTEXES && PREEMPT_COUNT
++	help
++	  Provide rwlock_pi_t for explicitly initialized task-context PI locks.
++	  Only TASK_RUNNING, sleepable process context with interrupts enabled
++	  is supported. Locks may migrate; recursive locking, upgrades, BH/IRQ
++	  variants and implicit per-CPU/RCU protection are not supported.
++	  Without this option the type and six operations map to native rwlock_t;
++	  callers must also obey native non-sleeping critical-section rules.
++
  config RWSEM_SPIN_ON_OWNER
         def_bool y
         depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW
 diff --git a/kernel/locking/Makefile b/kernel/locking/Makefile
-index 6d11cfb9b..52a98d974 100644
+index 6d11cfb9b..f9904e3b7 100644
 --- a/kernel/locking/Makefile
 +++ b/kernel/locking/Makefile
-@@ -32,3 +32,7 @@ obj-$(CONFIG_QUEUED_RWLOCKS) += qrwlock.o
+@@ -32,3 +32,9 @@ obj-$(CONFIG_QUEUED_RWLOCKS) += qrwlock.o
  obj-$(CONFIG_LOCK_TORTURE_TEST) += locktorture.o
  obj-$(CONFIG_WW_MUTEX_SELFTEST) += test-ww_mutex.o
  obj-$(CONFIG_LOCK_EVENT_COUNTS) += lock_events.o
@@ -286,6 +362,8 @@ index 6d11cfb9b..52a98d974 100644
 +ifneq ($(filter y,$(CONFIG_RWSEM_PI) $(CONFIG_RWLOCK_PI)),)
 +obj-y += rwbase_pi.o
 +endif
++
++obj-$(CONFIG_RWLOCK_PI) += rwlock_pi.o
 diff --git a/kernel/locking/locktorture.c b/kernel/locking/locktorture.c
 index 62d215b2e..50e3610cd 100644
 --- a/kernel/locking/locktorture.c
@@ -1202,6 +1280,118 @@ index 000000000..6892f0fa1
 +bool rwbase_pi_write_trylock(atomic_t *readers, struct rt_mutex *gate);
 +void rwbase_pi_write_release(atomic_t *readers, struct rt_mutex *gate, bool downgrade);
 +#endif
+diff --git a/kernel/locking/rwlock_pi.c b/kernel/locking/rwlock_pi.c
+new file mode 100644
+index 000000000..6f1b3f824
+--- /dev/null
++++ b/kernel/locking/rwlock_pi.c
+@@ -0,0 +1,106 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/export.h>
++#include <linux/rwlock_pi.h>
++#include <linux/sched.h>
++#include <linux/sched/debug.h>
++#include "rtmutex_common.h"
++#include "rwbase_pi.h"
++
++static bool pi_invalid_context(void)
++{
++	return in_interrupt() || in_atomic() || irqs_disabled() ||
++	       READ_ONCE(current->state) != TASK_RUNNING;
++}
++
++static void pi_require_context(void)
++{
++	if (WARN_ON_ONCE(pi_invalid_context()))
++		BUG();
++}
++
++static void pi_require_not_held(rwlock_pi_t *lock)
++{
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	if (debug_locks && !current->lockdep_recursion &&
++	    WARN_ON_ONCE(lockdep_is_held(lock)))
++		BUG();
++#endif
++}
++
++void __rwlock_init_pi(rwlock_pi_t *lock, const char *name,
++		      struct lock_class_key *key)
++{
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	debug_check_no_locks_freed(lock, sizeof(*lock));
++	lockdep_init_map_wait(&lock->dep_map, name, key, 0, LD_WAIT_SLEEP);
++#endif
++	atomic_set(&lock->readers, RWBASE_PI_READER_BIAS);
++	__rt_mutex_init(&lock->gate, name, key);
++	lock->gate.owner = (struct task_struct *)RT_MUTEX_PI_TAG;
++}
++EXPORT_SYMBOL(__rwlock_init_pi);
++
++void pi_read_lock(rwlock_pi_t *lock)
++{
++	pi_require_context();
++	pi_require_not_held(lock);
++	might_sleep();
++	lock_acquire_shared(&lock->dep_map, 0, 0, NULL, _RET_IP_);
++	rwbase_pi_read_lock(&lock->readers, &lock->gate, TASK_UNINTERRUPTIBLE);
++}
++EXPORT_SYMBOL(pi_read_lock);
++
++void pi_write_lock(rwlock_pi_t *lock)
++{
++	pi_require_context();
++	pi_require_not_held(lock);
++	might_sleep();
++	lock_acquire_exclusive(&lock->dep_map, 0, 0, NULL, _RET_IP_);
++	rwbase_pi_write_lock(&lock->readers, &lock->gate, TASK_UNINTERRUPTIBLE);
++}
++EXPORT_SYMBOL(pi_write_lock);
++
++int pi_read_trylock(rwlock_pi_t *lock)
++{
++	if (WARN_ON_ONCE(pi_invalid_context()))
++		return 0;
++	pi_require_not_held(lock);
++	if (!rwbase_pi_read_trylock(&lock->readers, &lock->gate))
++		return 0;
++	lock_acquire_shared(&lock->dep_map, 0, 1, NULL, _RET_IP_);
++	return 1;
++}
++EXPORT_SYMBOL(pi_read_trylock);
++
++int pi_write_trylock(rwlock_pi_t *lock)
++{
++	if (WARN_ON_ONCE(pi_invalid_context()))
++		return 0;
++	pi_require_not_held(lock);
++	if (!rwbase_pi_write_trylock(&lock->readers, &lock->gate))
++		return 0;
++	lock_acquire_exclusive(&lock->dep_map, 0, 1, NULL, _RET_IP_);
++	return 1;
++}
++EXPORT_SYMBOL(pi_write_trylock);
++
++void pi_read_unlock(rwlock_pi_t *lock)
++{
++	pi_require_context();
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	lockdep_assert_held_read(lock);
++#endif
++	lock_release(&lock->dep_map, _RET_IP_);
++	rwbase_pi_read_unlock(&lock->readers, &lock->gate);
++}
++EXPORT_SYMBOL(pi_read_unlock);
++
++void pi_write_unlock(rwlock_pi_t *lock)
++{
++	pi_require_context();
++	if (WARN_ON_ONCE(rt_mutex_owner(&lock->gate) != current))
++		BUG();
++	lock_release(&lock->dep_map, _RET_IP_);
++	rwbase_pi_write_release(&lock->readers, &lock->gate, false);
++}
++EXPORT_SYMBOL(pi_write_unlock);
 diff --git a/kernel/locking/rwsem.c b/kernel/locking/rwsem.c
 index cc5cc889b..243a58ed8 100644
 --- a/kernel/locking/rwsem.c
