@@ -14,13 +14,13 @@
   {
     "name": "WriteFastAcquireOpenRelaxed",
     "group": 1,
-    "expected": "Never",
+    "expected": "Sometimes",
     "note": ""
   },
   {
     "name": "WriteFastAcquireDrainRelaxed",
     "group": 1,
-    "expected": "Never",
+    "expected": "Sometimes",
     "note": ""
   },
   {

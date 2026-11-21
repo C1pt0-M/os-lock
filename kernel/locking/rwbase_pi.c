@@ -6,20 +6,8 @@
 #include "rtmutex_common.h"
 #include "rwbase_pi.h"
 
-bool rwbase_pi_read_trylock(atomic_t *readers, struct rt_mutex *gate)
-{
-	int count = atomic_read(readers);
-
-	while (count < 0) {
-		if (likely(atomic_try_cmpxchg_acquire(readers, &count,
-						     count + 1)))
-			return true;
-	}
-	return false;
-}
-
-static noinline int __sched rwbase_pi_read_slowlock(atomic_t *readers, struct rt_mutex *gate,
-						   int state)
+noinline int __sched rwbase_pi_read_slowlock(atomic_t *readers, struct rt_mutex *gate,
+					  int state)
 {
 	int ret;
 
@@ -33,31 +21,17 @@ static noinline int __sched rwbase_pi_read_slowlock(atomic_t *readers, struct rt
 	return ret;
 }
 
-int __sched rwbase_pi_read_lock(atomic_t *readers, struct rt_mutex *gate, int state)
-{
-	if (likely(rwbase_pi_read_trylock(readers, gate)))
-		return 0;
-	return rwbase_pi_read_slowlock(readers, gate, state);
-}
-
-static noinline void rwbase_pi_wake_writer(atomic_t *readers, struct rt_mutex *gate)
+noinline void rwbase_pi_wake_writer(atomic_t *readers, struct rt_mutex *gate)
 {
 	unsigned long flags;
 	DEFINE_WAKE_Q(wake_q);
 
 	raw_spin_lock_irqsave(&gate->wait_lock, flags);
-	/* A writer may have already finished the drain or rolled it back. */
+	/* A delayed old-cycle wake must recheck before taking an owner ref. */
 	if (!atomic_read(readers))
 		wake_q_add(&wake_q, rt_mutex_owner(gate));
 	raw_spin_unlock_irqrestore(&gate->wait_lock, flags);
 	wake_up_q(&wake_q);
-}
-
-void rwbase_pi_read_unlock(atomic_t *readers, struct rt_mutex *gate)
-{
-	/* Publish this reader's critical section, including the last exit. */
-	if (unlikely(atomic_dec_and_test(readers)))
-		rwbase_pi_wake_writer(readers, gate);
 }
 
 static bool rwbase_pi_finish_drain(atomic_t *readers)
@@ -68,22 +42,16 @@ static bool rwbase_pi_finish_drain(atomic_t *readers)
 	return true;
 }
 
-static void rwbase_pi_reopen(atomic_t *readers, int delta)
+noinline int __sched rwbase_pi_write_slowlock(atomic_t *readers, struct rt_mutex *gate,
+					   int state)
 {
-	/* Preserve concurrent reader exits; publish to fast-path readers. */
-	atomic_add_return_release(delta, readers);
-}
-
-int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state)
-{
-	int ret;
-
-	ret = rt_mutex_lock_nolockdep(gate, state);
-	if (ret)
-		return ret;
-
 	raw_spin_lock_irq(&gate->wait_lock);
 	(void)atomic_sub_return(RWBASE_PI_READER_BIAS, readers);
+	/* Readers may have left after the fast CAS failed: no state change needed. */
+	if (rwbase_pi_finish_drain(readers)) {
+		raw_spin_unlock_irq(&gate->wait_lock);
+		return 0;
+	}
 	for (;;) {
 		set_current_state(state);
 		if (rwbase_pi_finish_drain(readers)) {
@@ -98,38 +66,9 @@ int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int s
 		raw_spin_lock_irq(&gate->wait_lock);
 	}
 	__set_current_state(TASK_RUNNING);
-	rwbase_pi_reopen(readers, RWBASE_PI_READER_BIAS);
+	/* Cancellation must preserve concurrent reader exits, unlike write release. */
+	atomic_add_return_release(RWBASE_PI_READER_BIAS, readers);
 	raw_spin_unlock_irq(&gate->wait_lock);
 	rt_mutex_unlock_nolockdep(gate);
 	return -EINTR;
-}
-
-bool rwbase_pi_write_trylock(atomic_t *readers, struct rt_mutex *gate)
-{
-	unsigned long flags;
-	bool locked;
-
-	if (!rt_mutex_trylock_nolockdep(gate))
-		return false;
-	raw_spin_lock_irqsave(&gate->wait_lock, flags);
-	(void)atomic_sub_return(RWBASE_PI_READER_BIAS, readers);
-	locked = rwbase_pi_finish_drain(readers);
-	if (!locked)
-		rwbase_pi_reopen(readers, RWBASE_PI_READER_BIAS);
-	raw_spin_unlock_irqrestore(&gate->wait_lock, flags);
-	if (!locked)
-		rt_mutex_unlock_nolockdep(gate);
-	return locked;
-}
-
-void rwbase_pi_write_release(atomic_t *readers, struct rt_mutex *gate, bool downgrade)
-{
-	unsigned long flags;
-	int delta = (int)((unsigned int)RWBASE_PI_READER_BIAS -
-			  RWBASE_PI_WRITER_BIAS + downgrade);
-
-	raw_spin_lock_irqsave(&gate->wait_lock, flags);
-	rwbase_pi_reopen(readers, delta);
-	raw_spin_unlock_irqrestore(&gate->wait_lock, flags);
-	rt_mutex_unlock_nolockdep(gate);
 }
