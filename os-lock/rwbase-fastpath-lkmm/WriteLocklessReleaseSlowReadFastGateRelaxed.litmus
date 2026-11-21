@@ -1,0 +1,10 @@
+C WriteLocklessReleaseSlowReadFastGateRelaxed
+{ atomic_t r=ATOMIC_INIT(4); atomic_t gate=ATOMIC_INIT(1); }
+P0(atomic_t *r,atomic_t *gate,int *x) { int ret; WRITE_ONCE(*x,1); atomic_set_release(r,-8); ret=atomic_cmpxchg_release(gate,1,0); }
+P1(atomic_t *r,atomic_t *gate,int *x,spinlock_t *wl) {
+ int owner; int before=-1; int after=-1; int val=-1;
+ spin_lock(wl); owner=atomic_cmpxchg_relaxed(gate,0,2);
+ if(owner == 0) { before=atomic_read(r); atomic_inc(r); after=atomic_read(r); val=READ_ONCE(*x); }
+ spin_unlock(wl);
+}
+exists (1:owner=0 /\ (1:before=4 \/ 1:val=0))

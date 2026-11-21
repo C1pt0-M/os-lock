@@ -1,0 +1,170 @@
+[
+  {
+    "name": "WriteFastAcquireOpenAcquire",
+    "group": 1,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "WriteFastAcquireDrainAcquire",
+    "group": 1,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "WriteFastAcquireOpenRelaxed",
+    "group": 1,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "WriteFastAcquireDrainRelaxed",
+    "group": 1,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "WriteLocklessReleaseFastReadReleaseAcquire",
+    "group": 2,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "WriteLocklessReleaseFastReadRelaxedPublish",
+    "group": 2,
+    "expected": "Sometimes",
+    "note": ""
+  },
+  {
+    "name": "WriteLocklessReleaseFastReadRelaxedRead",
+    "group": 2,
+    "expected": "Sometimes",
+    "note": ""
+  },
+  {
+    "name": "WriteLocklessReleaseSlowReadFastGateAcquire",
+    "group": 3,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "WriteLocklessReleaseSlowReadFastGateRelaxed",
+    "group": 3,
+    "expected": "Sometimes",
+    "note": ""
+  },
+  {
+    "name": "WriteLocklessReleaseSlowReadFixedSlowAcquire",
+    "group": 3,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "WriteLocklessReleaseSlowReadOldSlowRelaxed",
+    "group": 3,
+    "expected": "Sometimes",
+    "note": ""
+  },
+  {
+    "name": "DelayedWakeWriterSafetySafe",
+    "group": 4,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "DelayedWakeWriterSafetyNoFinishLock",
+    "group": 4,
+    "expected": "Sometimes",
+    "note": ""
+  },
+  {
+    "name": "DelayedWakeWriterSafetyNoRecheck",
+    "group": 4,
+    "expected": "Sometimes",
+    "note": ""
+  },
+  {
+    "name": "DelayedWakeWriterSafetyNextFast",
+    "group": 4,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "DelayedWakeWriterSafetyNextDrain",
+    "group": 4,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "DelayedWakeWriterSafetyNextCancel",
+    "group": 4,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "DelayedWakeWriterNoLostWakeOrdered",
+    "group": 4,
+    "expected": "Never",
+    "note": "Abstract final state-check window; actual wait_lock adds serialization; successful dec_and_test fully ordered."
+  },
+  {
+    "name": "DelayedWakeWriterNoLostWakeWeakState",
+    "group": 4,
+    "expected": "Sometimes",
+    "note": "Abstract final state-check window; actual wait_lock adds serialization; successful dec_and_test fully ordered."
+  },
+  {
+    "name": "WriteTrylockNoCloseAcquire",
+    "group": 5,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "WriteTrylockNoCloseBrokenSet",
+    "group": 5,
+    "expected": "Sometimes",
+    "note": "Negative control uses illegal active-reader compare value; reader admission race permits both outcomes."
+  },
+  {
+    "name": "WriteTrylockNoCloseConcurrentReaders",
+    "group": 5,
+    "expected": "Sometimes",
+    "note": "Allowed progress witness: failed writer does not close admission; another fast reader succeeds; original reader exits without losing count."
+  },
+  {
+    "name": "WriteTrylockNoCloseCountInvariant",
+    "group": 5,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "DowngradeLocklessReleaseVisibilityRelease",
+    "group": 6,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "DowngradeLocklessReleaseVisibilityRelaxed",
+    "group": 6,
+    "expected": "Sometimes",
+    "note": ""
+  },
+  {
+    "name": "DowngradeLocklessReleaseWriterBlocked",
+    "group": 6,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "DowngradeLocklessReleaseLastExit",
+    "group": 6,
+    "expected": "Never",
+    "note": ""
+  },
+  {
+    "name": "DelayedWakeWriterSafetyNewReaderDrainSplit",
+    "group": 4,
+    "expected": "Never",
+    "note": "Compositional second-cycle proof: new owner installed before -7 open state; close/finish under same wait_lock; active reader may exit before/after close."
+  }
+]

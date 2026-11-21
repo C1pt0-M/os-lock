@@ -1,0 +1,16 @@
+C DelayedWakeWriterSafetyNewReaderDrainSplit
+{ atomic_t r=ATOMIC_INIT(-7); atomic_t gate=ATOMIC_INIT(2); int epoch=0; }
+P0(atomic_t *r,atomic_t *gate,spinlock_t *wl,int *epoch) {
+ int seen; int count=-1; int owner=-1;
+ spin_lock(wl); seen=READ_ONCE(*epoch); count=atomic_read(r);
+ if(count == 0) owner=atomic_read(gate);
+ spin_unlock(wl);
+}
+P1(atomic_t *r,atomic_t *gate,spinlock_t *wl,int *epoch) {
+ int n; int count;
+ spin_lock(wl); WRITE_ONCE(*epoch,1); n=atomic_sub_return(-8,r); spin_unlock(wl);
+ spin_lock(wl); count=atomic_read_acquire(r); if(count == 0) atomic_set(r,4); spin_unlock(wl);
+ if(count == 0) { atomic_set_release(r,-8); atomic_set_release(gate,0); }
+}
+P2(atomic_t *r) { int last; last=atomic_dec_and_test(r); }
+exists (0:count=0 /\ 0:owner=0)

@@ -1,0 +1,5 @@
+C DowngradeLocklessReleaseVisibilityRelaxed
+{ atomic_t r=ATOMIC_INIT(4); }
+P0(atomic_t *r,int *x) { WRITE_ONCE(*x,1); atomic_set(r,-7); }
+P1(atomic_t *r,int *x) { int old; int val=-1; old=atomic_cmpxchg_acquire(r,-7,-6); if(old == -7) val=READ_ONCE(*x); }
+exists (1:old=-7 /\ 1:val=0)

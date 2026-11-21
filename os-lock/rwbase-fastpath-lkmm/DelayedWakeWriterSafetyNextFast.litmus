@@ -1,0 +1,19 @@
+C DelayedWakeWriterSafetyNextFast
+{ atomic_t r=ATOMIC_INIT(1); atomic_t gate=ATOMIC_INIT(1); }
+P0(atomic_t *r,atomic_t *gate,spinlock_t *wl) {
+ int last; int count=-1; int owner=-1;
+ last=atomic_dec_and_test(r);
+ if(last) { spin_lock(wl); count=atomic_read(r); if(count == 0) owner=atomic_read(gate); spin_unlock(wl); }
+}
+P1(atomic_t *r,atomic_t *gate,spinlock_t *wl) {
+ int count;
+ spin_lock(wl); count=atomic_read_acquire(r); if(count == 0) atomic_set(r,4); spin_unlock(wl);
+ if(count == 0) { atomic_set_release(r,-8); atomic_set_release(gate,0); }
+}
+P2(atomic_t *r,atomic_t *gate,spinlock_t *wl) {
+ int owner; int count=-1;
+ owner=atomic_cmpxchg_acquire(gate,0,2);
+ if(owner == 0) { count=atomic_cmpxchg_acquire(r,-8,4);
+ if(count == -8) { atomic_set_release(r,-8); atomic_set_release(gate,0); } }
+}
+exists (0:count=0 /\ 0:owner=0)

@@ -1,0 +1,5 @@
+C DelayedWakeWriterNoLostWakeOrdered
+{ atomic_t r=ATOMIC_INIT(1); }
+P0(atomic_t *r,int *state) { int n; int sleeping=-1; WRITE_ONCE(*state,1); smp_mb(); n=atomic_read(r); }
+P1(atomic_t *r,int *state) { int last; int seen=-1; last=atomic_dec_and_test(r); if(last) seen=READ_ONCE(*state); }
+exists (0:n=1 /\ 1:seen=0)

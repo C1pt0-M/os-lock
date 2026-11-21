@@ -1,0 +1,5 @@
+C WriteLocklessReleaseFastReadReleaseAcquire
+{ atomic_t r=ATOMIC_INIT(4); }
+P0(atomic_t *r,int *x) { WRITE_ONCE(*x,1); atomic_set_release(r,-8); }
+P1(atomic_t *r,int *x) { int old; int val=-1; old=atomic_cmpxchg_acquire(r,-8,-7); if(old == -8) val=READ_ONCE(*x); }
+exists (1:old=-8 /\ 1:val=0)

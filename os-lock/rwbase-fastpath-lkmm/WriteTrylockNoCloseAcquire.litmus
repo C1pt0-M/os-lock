@@ -1,0 +1,5 @@
+C WriteTrylockNoCloseAcquire
+{ atomic_t r=ATOMIC_INIT(-7); }
+P0(atomic_t *r) { int got; got=atomic_cmpxchg_acquire(r,-8,4); }
+P1(atomic_t *r) { int old; old=atomic_cmpxchg_acquire(r,-7,-6); }
+exists (r=4)

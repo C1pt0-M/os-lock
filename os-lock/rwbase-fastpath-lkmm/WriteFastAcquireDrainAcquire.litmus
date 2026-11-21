@@ -1,0 +1,16 @@
+C WriteFastAcquireDrainAcquire
+{ atomic_t r=ATOMIC_INIT(1); }
+P0(atomic_t *r, int *x)
+{ int last; WRITE_ONCE(*x,1); last=atomic_dec_and_test(r); }
+P1(atomic_t *r, int *open)
+{
+ int count;
+ count=atomic_read_acquire(r);
+ if(count == 0) { atomic_set(r,4); atomic_set_release(r,-8); WRITE_ONCE(*open,1); }
+}
+P2(atomic_t *r, int *x, int *open)
+{ int gate; int old=-1; int val=-1;
+ gate=READ_ONCE(*open);
+ if(gate) { old=atomic_cmpxchg_acquire(r,-8,4); if(old == -8) val=READ_ONCE(*x); }
+}
+exists (2:old=-8 /\ 2:val=0)

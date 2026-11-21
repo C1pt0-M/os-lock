@@ -1,0 +1,5 @@
+C DowngradeLocklessReleaseWriterBlocked
+{ atomic_t r=ATOMIC_INIT(4); atomic_t gate=ATOMIC_INIT(1); }
+P0(atomic_t *r,atomic_t *gate) { atomic_set_release(r,-7); atomic_set_release(gate,0); }
+P1(atomic_t *r,atomic_t *gate) { int owner; int got=-1; owner=atomic_cmpxchg_acquire(gate,0,2); if(owner == 0) got=atomic_cmpxchg_acquire(r,-8,4); }
+exists (1:owner=0 /\ 1:got=-8)

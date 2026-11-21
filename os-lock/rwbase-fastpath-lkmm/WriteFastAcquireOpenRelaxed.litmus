@@ -1,0 +1,15 @@
+C WriteFastAcquireOpenRelaxed
+{ atomic_t r=ATOMIC_INIT(-7); }
+P0(atomic_t *r, int *x)
+{
+ int last;
+ WRITE_ONCE(*x,1);
+ last=atomic_dec_and_test(r);
+}
+P1(atomic_t *r, int *x)
+{
+ int old; int val=-1;
+ old=atomic_cmpxchg_relaxed(r,-8,4);
+ if(old == -8) val=READ_ONCE(*x);
+}
+exists (1:old=-8 /\ 1:val=0)

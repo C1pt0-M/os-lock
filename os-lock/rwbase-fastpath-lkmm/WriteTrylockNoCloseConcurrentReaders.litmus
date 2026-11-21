@@ -1,0 +1,6 @@
+C WriteTrylockNoCloseConcurrentReaders
+{ atomic_t r=ATOMIC_INIT(-7); }
+P0(atomic_t *r) { int old; old=atomic_cmpxchg_acquire(r,-8,4); }
+P1(atomic_t *r) { int old; old=atomic_cmpxchg_acquire(r,-7,-6); }
+P2(atomic_t *r) { int last; last=atomic_dec_and_test(r); }
+exists (0:old=-7 /\ 1:old=-7 /\ r=-7)

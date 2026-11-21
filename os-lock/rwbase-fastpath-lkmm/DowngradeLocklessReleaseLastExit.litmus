@@ -1,0 +1,6 @@
+C DowngradeLocklessReleaseLastExit
+{ atomic_t r=ATOMIC_INIT(4); atomic_t gate=ATOMIC_INIT(1); }
+P0(atomic_t *r,atomic_t *gate,int *x) { WRITE_ONCE(*x,1); atomic_set_release(r,-7); atomic_set_release(gate,0); }
+P1(atomic_t *r,atomic_t *gate,int *x) { int owner; int old=-1; int val=-1; owner=atomic_cmpxchg_acquire(gate,0,2); if(owner == 0) { old=atomic_sub_return(-8,r); if(old == 1) { old=atomic_read_acquire(r); if(old == 0) { atomic_set(r,4); val=READ_ONCE(*x); } } } }
+P2(atomic_t *r,atomic_t *gate) { int owner; int last=-1; owner=atomic_read_acquire(gate); if(owner == 0) last=atomic_dec_and_test(r); }
+exists (1:val=0)

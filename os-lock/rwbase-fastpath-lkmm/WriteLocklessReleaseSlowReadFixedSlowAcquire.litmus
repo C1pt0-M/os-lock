@@ -1,0 +1,12 @@
+C WriteLocklessReleaseSlowReadFixedSlowAcquire
+{ atomic_t r=ATOMIC_INIT(4); atomic_t gate=ATOMIC_INIT(1); }
+P0(atomic_t *r,atomic_t *gate,int *x) { WRITE_ONCE(*x,1); atomic_set_release(r,-8); atomic_set_release(gate,4); }
+P1(atomic_t *r,atomic_t *gate,int *x,spinlock_t *wl) {
+ int flag; int owner; int installed=-1; int before=-1; int val=-1;
+ spin_lock(wl);
+ flag=atomic_cmpxchg_relaxed(gate,1,5); smp_mb__after_atomic();
+ owner=atomic_read(gate);
+ if(owner == 4) { installed=atomic_xchg_acquire(gate,6); if(installed == 4) { before=atomic_read(r); atomic_inc(r); val=READ_ONCE(*x); } }
+ spin_unlock(wl);
+}
+exists (1:installed=4 /\ (1:before=4 \/ 1:val=0))
