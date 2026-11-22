@@ -1,0 +1,94 @@
+# Linux 5.10.274 按锁优先级继承
+
+面向计算机系统能力大赛 OS 锁赛题：在 Linux stable `3a323bc22`（5.10.274）上，为内核 **Mutex、rwsem、rwlock** 提供按锁选用的优先级继承（PI）。交付的内核与测试源码冻结于 `290d0b5b8`。`CONFIG_MUTEX_PI`、`CONFIG_RWSEM_PI`、`CONFIG_RWLOCK_PI` 独立、默认关闭；打开开关只提供能力，不替换现有锁。它不是 PREEMPT_RT，也不承诺硬实时或生产环境的最坏时延。
+
+## 架构与代码地图
+
+```text
+  RT-Mutex PI tag + 05098346e slow-path acquire fix
+                 |                       |
+                 |                  shared rwbase_pi
+                 |                     /        \
+             mutex PI              rwsem PI    rwlock_pi_t
+```
+
+Mutex 直连 RT-Mutex；rwsem 和 rwlock 共享读者计数、写者 gate、DRAIN 等待与唤醒机制，不把 Mutex 硬套进读写锁路径。`05098346e` 修复 RT-Mutex 慢获取成功路径的 acquire 排序，既有 PI-futex 也走该底座。
+
+| 阶段 | 主要改动路径（相对仓库根） |
+|---|---|
+| Stage 1：Mutex | `include/linux/mutex.h`、`include/linux/rtmutex.h`、`kernel/Kconfig.locks`、`kernel/locking/mutex.c`、`kernel/locking/rtmutex.c`、`kernel/locking/rtmutex_common.h`、`kernel/locking/locktorture.c`、`os-lock/Makefile`、`os-lock/mutex_pi_test.c` |
+| Stage 2：rwsem | `include/linux/rwsem.h`、`include/linux/rtmutex.h`、`kernel/Kconfig.locks`、`kernel/locking/rwsem.c`、`kernel/locking/rtmutex.c`、`kernel/locking/rtmutex_common.h`、`os-lock/Makefile`、`os-lock/rwsem_pi_test.c` |
+| Stage 3：rwlock | `include/linux/rwlock_pi.h`、`include/linux/rtmutex.h`、`kernel/Kconfig.locks`、`kernel/locking/Makefile`、`kernel/locking/rwbase_pi.c`、`kernel/locking/rwbase_pi.h`、`kernel/locking/rwlock_pi.c`、`kernel/locking/rwsem.c`、`kernel/locking/rtmutex.c`、`kernel/locking/rtmutex_common.h`、`os-lock/Makefile`、`os-lock/rwlock_pi_test.c`、`os-lock/rwlock-pi-tests.md` |
+
+- **Mutex（32 B）**：`mutex_init_pi()` / `DEFINE_MUTEX_PI()` 显式选择 PI。原生状态与 RT-Mutex 后端共用 union，用 owner 字低位标记区分，不在每把锁后追加后端对象。显式 PI 锁能向单一持有者捐赠，并沿阻塞链传播。
+- **rwsem（40 B）**：`init_rwsem_pi()` / `DECLARE_RWSEM_PI()` 启用后，原生字段与 PI gate/读计数状态共用 union；并发读者不串行化。`WAIT_GATE` 可向持 gate 的写者捐赠；`DRAIN` 等的是活跃匿名读者，不承诺向每个读者捐赠。
+- **rwlock（原生 8 B，独立 PI 型 40 B）**：不全局扩大 `rwlock_t`，原生自旋锁和 `filp` 256 B 槽保持不变。新调用点用 `rwlock_init_pi()` / `DEFINE_RWLOCK_PI()` 与 `pi_read_*()` / `pi_write_*()`，仅用于可睡眠任务上下文。没有 PI 的 BH/IRQ 变体，类型与编译负例阻止把 PI 对象交给原生 BH/IRQ API；运行期上下文约束仍须遵守。关闭开关时类型别名到原生锁，调用点仍需遵循两种配置的共同安全子集。详见 [rwlock 契约与测试](os-lock/rwlock-pi-tests.md)。
+
+上述大小限于普通 x86-64 验收配置，不外推到 Lockdep 等调试配置。
+
+## 核心实测
+
+统一对照：WSL/KVM、4 vCPU、2 GiB、`kvm-clock`、`slab_nomerge`、无探针；原版、冻结版 000、冻结版 111 各三次独立启动。先按客体汇总，再取三次启动中位数。`111 原生` 与 `111 PI` 使用同一内核、选用不同锁对象。下表不把其它条件的专项成绩混入统一对照。
+
+| 无竞争开销（ns/加解锁对） | 原版原生 | 000 原生 | 111 原生 | 111 PI |
+|---|---:|---:|---:|---:|
+| Mutex | 13.872 | 14.223 | 13.894 | 14.362 |
+| rwsem 读 | 11.809 | 11.994 | 11.641 | 12.372 |
+| rwsem 写 | 12.088 | 12.237 | 11.674 | 49.790 |
+| rwlock 读 | 12.247 | 12.536 | 10.980 | 20.556 |
+| rwlock 写 | 6.290 | 6.456 | 6.223 | 55.230 |
+
+| 证据 | 结果与边界 |
+|---|---|
+| 实际 Slab | 7 种 cache × 5 个属性 × 9 客体，**315/315 一致**；`filp` 对象/槽仍为 256/256 B。只表示这七种 cache 未膨胀。 |
+| Mutex 反转 | 有中优先级干扰任务 M 时，H 等锁 **35.047 → 5.005 ms**（111 原生 → PI）；无 M 约 5 ms。 |
+| rwsem 反转 | 有 M 时，`WAIT_GATE` **14.032 → 2.010 ms**；`DRAIN` **14.037 → 14.045 ms**，未改善。 |
+| rwlock 响应 | 有 M、跨 CPU 的 H 读/写 CPU 时间分别 **2176.799 → 20.113 µs**、**2233.457 → 22.474 µs**；相应墙钟响应并未同比下降。无锁依赖高任务响应 **2.182 → 0.000872 ms**；`DRAIN` 反例 **2.285 → 14.180 ms**。 |
+| 写争用代价 | 同一 111 镜像，4R4W 吞吐（kops/s）rwsem **323.903 → 160.894**、rwlock **450.117 → 156.914**；不能以无竞争或读多场景代替写密集负载。 |
+| 编译及异构链 | **19/19**：普通 SMP 8、调试 SMP 8、UP 3；001 独立可用。**72/72**：三锁六排列，每组两种部署、六套环境；1 vCPU 的两种部署均为同 CPU。 |
+| sanitizer 终审 | Stage 2/3 KASAN 均 5/5、零运行期报告。Stage 2 严格 KCSAN 原报告 `BLOCKED`，原版对照复现遗留访问后按项终审。Stage 3 KCSAN 功能 5/5，打印六条已审计遗留访问（B3×2、N1×3、N2×1），用户接受后冻结；已打印新增 PI/未分类命中为 0，**不是零告警或无竞态证明**。 |
+
+证据在交付结果目录（通常在仓库旁，不随 Git 源码发布）：`final-baseline-comparison/report.md`、`rwsem-pi-integrate-results/{report.md,sanitizers/report.md}`、`rwlock-pi-results/{report.md,sanitizers/report.md,sanitizers/freeze-verification.txt}`。表中时延、吞吐均为合成场景测量；原始用户态 `bench_sleep` 的默认 RT 限流记录也保留，不把它当作三锁接口性能或生产尾延迟证据。
+
+## 独立研究分支（未并入交付内核）
+
+| 分支 / 提交 | 已验证结论及不合入原因 |
+|---|---|
+| `feature/rwbase-fastpath` · `d501bda21` | herd7 7.58 的 **28 项 LKMM 检查**与人工生命周期审计；写快路径及写释放绕开额外 `wait_lock`，慢路径保留同步。稳定标尺重测的三启动中位数：无竞争 PI 写 rwsem **52 → 18 ns**、rwlock **58 → 25 ns**；rwlock 7R1W/4R4W 吞吐三轮均降，0R8W 与 rwsem 争用方向不一。未跑 sanitizer，保留独立分支。证据：`rwbase-fastpath-retest/report.md`。 |
+| `experiment/rwsem-pi-dplus-complete` · `cec729830` | 路线 D+ K=2/4：快读不拿 gate，固定 RT-Mutex 槽让写者逐槽向读者捐赠；慢读和写者仍用 gate。K=4 的 4R0W **1387.7 kops/s**，约为路线 A（冻结版 gate）的 **99.5%**；有 M 时 2/4 读者反转由 A 的 **8.78/10.28 ms** 降到 **1.12/2.26 ms**。K=2/4 普通对象 **104/168 B**，混合负载无普遍收益；KCSAN 五条 `RTM-owner` 报告阻塞。证据：`rwsem-pi-dplus-complete-results/report.md`。 |
+| `experiment/rwsem-pi-proxy-fast-design` · `bf6813dc6` | 设计分支的 `os-lock/dplus-lkmm/` 含 **15 项**模型，记录槽复用为何需要配对 acquire 以及 5.10 慢获取缺陷；不是生产实现或完整运行期验证。 |
+| `experiment/rwsem-pi-multi-reader` · `c7fad0659` | 路线 C 的有界多目标 PI 离线验证，`os-lock/pi-model/report.md` 记录 **8,488 个结构状态**。结果受模型边界约束，不是内核实现；与 Stage 3 的 rwlock 选型同名但不是同一方案。 |
+
+## 快速构建与 QEMU 复现
+
+依赖见 [基线指南](OS_LOCK_BASELINE.md)，需要 `busybox-static`、可读写的 `/dev/kvm`，路径不要有空白。不需要更换宿主内核或用 sudo 启动。建议在源码目录外新建构建目录：
+
+```bash
+build=$HOME/os-lock/build-demo-111
+mkdir -p "$build"
+cp OS_LOCK_BASELINE.config "$build/.config"
+scripts/config --file "$build/.config" --set-str LOCALVERSION -demo-111 \
+  -d LOCALVERSION_AUTO -e MUTEX_PI -e RWSEM_PI -e RWLOCK_PI
+make O="$build" LOCALVERSION= olddefconfig
+make O="$build" LOCALVERSION= -j6 bzImage modules_prepare
+# 此 5.10 构建有时只生成 vmlinux.symvers；本配置使用内建内核和外置演示模块。
+if [ ! -s "$build/Module.symvers" ]; then
+  cp "$build/vmlinux.symvers" "$build/Module.symvers"
+fi
+./os-lock/run-pi-demo.sh "$build"                   # 编译外置模块并启动
+./os-lock/run-pi-demo.sh "$build" --prepare-only    # 只编译打包
+# 可加 --out /tmp/lock-demo-output（目录须不存在）；默认用独立临时目录
+```
+
+新打包的客体逐个运行 Mutex/rwsem/rwlock 功能、原生/PI 反转对照及六种三锁排列（4 vCPU 下 12 条链）。成功时输出 `DEMO_PASS,...`、12 条 `RLP_CHAIN,...,PASS`、`GUEST_EXIT=0` 及 `PI DEMO PASS (three locks; 12/12 chains)`。`serial.log` 与镜像哈希留在脚本打印的输出目录。
+
+已有交付归档时可跳过编译：
+
+```bash
+pack=$HOME/os-lock/archive-preserved/demo-final-111
+./os-lock/run-pi-demo.sh --prebuilt "$pack/bzImage" "$pack/initramfs.cpio.gz"
+```
+
+归档的约 17 MB 双文件包启动后验证三锁及对照套件，结束显示 `PI DEMO PASS (archived three-lock comparison)`。该 initramfs 固定执行原对照夹具，内核可在数秒内启动，但**完整套件实测约 104 秒（内核约 1.07 秒进入 `/init`），并不包含上述六排列用例**。也可用 `--prebuilt` 启动由本脚本生成的内核/ramfs 配对，届时仍检查 12 条链。不要混用不同版本的内核和模块。
+
+基线复现另见 [OS_LOCK_BASELINE.md](OS_LOCK_BASELINE.md) 和 `./os-lock/run-baseline.sh [--prepare-only]`；该脚本会在仓库旁 `build-baseline/os-lock-tests/` 重建用户态基线夹具。若需要保全已封存基线，请仅只读复用镜像，或者在独立的基线环境重建。重建**真正原版**请使用 `3a323bc22` 或仅附文档和夹具、未改动内核源码的 `ffcb4adec`，不要把当前分支关掉三个开关后称作原版。

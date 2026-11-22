@@ -1,0 +1,169 @@
+#!/usr/bin/env bash
+set -euo pipefail
+export LC_ALL=C
+
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+usage() {
+    printf 'Usage: %s <build_dir> [--prepare-only] [--out <dir>]\n       %s --prebuilt <bzImage> <initramfs.cpio.gz>\n' "$0" "$0"
+}
+check_path() { [[ $1 != *[[:space:]]* ]] || fail "Whitespace in path: $1"; }
+
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+prepare=false
+out=
+case ${1:-} in
+    -h|--help) usage; exit 0 ;;
+    --prebuilt)
+        [[ $# == 3 ]] || { usage >&2; exit 2; }
+        kernel=$(realpath -e -- "$2")
+        initrd=$(realpath -e -- "$3")
+        ;;
+    ''|-*) usage >&2; exit 2 ;;
+    *)
+        build=$(realpath -e -- "$1")
+        shift
+        while (($#)); do
+            case $1 in
+                --prepare-only) prepare=true; shift ;;
+                --out)
+                    [[ $# -ge 2 && -n $2 ]] || { usage >&2; exit 2; }
+                    out=$(realpath -m -- "$2"); shift 2 ;;
+                *) usage >&2; exit 2 ;;
+            esac
+        done
+        check_path "$build"
+        [[ $build != "$repo" && $build != "$repo/"* ]] || fail 'Use an out-of-tree kernel build.'
+        kernel="$build/arch/x86/boot/bzImage"
+        for file in .config Module.symvers Makefile include/config/kernel.release; do
+            [[ -s $build/$file ]] || fail "Missing $build/$file (see OS_LOCK_README.md)"
+        done
+        for opt in MUTEX_PI RWSEM_PI RWLOCK_PI SMP MODULES MODULE_UNLOAD; do
+            grep -qx "CONFIG_$opt=y" "$build/.config" || fail "CONFIG_$opt=y is required."
+        done
+        [[ -x $build/usr/gen_init_cpio ]] || fail 'Missing usr/gen_init_cpio; build bzImage first.'
+        [[ -x /bin/busybox ]] || fail 'Install busybox-static.'
+        headers=$(readelf -l /bin/busybox)
+        [[ $headers != *INTERP* ]] || fail 'Install busybox-static.'
+        ;;
+esac
+check_path "$repo"
+check_path "$kernel"
+[[ -s $kernel ]] || fail "Missing kernel: $kernel"
+if [[ -v initrd ]]; then
+    check_path "$initrd"
+    [[ -s $initrd ]] || fail "Missing initramfs: $initrd"
+fi
+if ! $prepare; then
+    command -v qemu-system-x86_64 >/dev/null || fail 'Missing qemu-system-x86_64.'
+    [[ -r /dev/kvm && -w /dev/kvm ]] || fail 'Current user needs read/write access to /dev/kvm.'
+fi
+if [[ -z $out ]]; then
+    tmp=$(realpath -e -- "${TMPDIR:-/tmp}")
+    check_path "$tmp"
+    [[ $tmp != "$repo" && $tmp != "$repo/"* ]] || fail 'TMPDIR must be outside the repository.'
+    out=$(mktemp -d "$tmp/os-lock-pi-demo.XXXXXX")
+else
+    check_path "$out"
+    [[ $out != "$repo" && $out != "$repo/"* ]] || fail 'Output must be outside the repository.'
+    mkdir -- "$out" || fail '--out must be a new directory with an existing parent.'
+fi
+printf 'Output: %s\n' "$out"
+
+if [[ -v build ]]; then
+    mkdir -- "$out/modules"
+    cp -- "$repo"/os-lock/{Makefile,mutex_pi_test.c,rwsem_pi_test.c,rwlock_pi_test.c} "$out/modules/"
+    if ! make -C "$build" M="$out/modules" LOCALVERSION= KCFLAGS=-Werror modules >"$out/build.log" 2>&1; then
+        tail -n 30 "$out/build.log" >&2; fail 'Module build failed.'
+    fi
+    cat >"$out/init" <<'INIT'
+#!/bin/busybox sh
+set -eu
+export PATH=/bin
+trap 'rc=$?; echo GUEST_EXIT=$rc; poweroff -f' EXIT
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+echo "CPUS=$(cat /sys/devices/system/cpu/online)"
+echo "CLOCK=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
+run() {
+    name=$1 module=$2; shift 2
+    insmod "/$module.ko" "$@"
+    rmmod "$module"
+    echo "DEMO_PASS,$name"
+}
+run mutex mutex_pi_test
+run rwsem rwsem_pi_test suite=0
+for pi in 0 1; do
+    run "rwsem-inversion-$pi" rwsem_pi_test suite=3 pi_mode=$pi
+    run "rwlock-inversion-$pi" rwlock_pi_test suite=4 kind=$pi
+done
+run rwlock rwlock_pi_test suite=0 kind=1
+run three-lock-chain rwlock_pi_test suite=1 kind=1
+echo PI_DEMO_DONE
+INIT
+    cat >"$out/initramfs.list" <<EOF
+dir /bin 0755 0 0
+dir /proc 0555 0 0
+dir /sys 0555 0 0
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+nod /dev/null 0666 0 0 c 1 3
+file /bin/busybox /bin/busybox 0755 0 0
+file /init $out/init 0755 0 0
+EOF
+    for module in mutex_pi_test rwsem_pi_test rwlock_pi_test; do
+        printf 'file /%s.ko %s/modules/%s.ko 0644 0 0\n' "$module" "$out" "$module" >>"$out/initramfs.list"
+    done
+    initrd="$out/initramfs.cpio.gz"
+    "$build/usr/gen_init_cpio" "$out/initramfs.list" | gzip -n >"$initrd"
+    printf 'Prepared: %s\n' "$initrd"
+fi
+gzip -t -- "$initrd"
+sha256sum -- "$kernel" "$initrd" >"$out/artifacts.sha256"
+if $prepare; then exit 0; fi
+
+log="$out/serial.log"
+if ! timeout -k 10s 300s qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 2G \
+    -kernel "$kernel" -initrd "$initrd" -nographic -no-reboot -nic none \
+    -append 'console=ttyS0 rdinit=/init nokaslr slab_nomerge loglevel=7 phase=pilot' \
+    </dev/null 2>&1 | tr -d '\r' | tee "$log"; then
+    fail "QEMU failed or timed out: $log"
+fi
+if grep -E 'BUG:|WARNING:|Oops:|Kernel panic|general protection fault|Call Trace:|,FAIL([,[:space:]]|$)' "$log" >&2; then
+    fail "Guest reported a failure: $log"
+fi
+# Archived init prints a second copy of dmesg; never count that as a test run.
+sed '/^DMESG_ARCHIVE_BEGIN$/,$d' "$log" >"$out/check.log"
+check="$out/check.log"
+need() { grep -Eq -- "$1" "$check" || fail "Missing marker ($1): $log"; }
+need '^GUEST_EXIT=0$'
+need '^CPUS=0-3$'
+need '^CLOCK=kvm-clock$'
+grep -q 'reboot: Power down' "$log" || fail "No clean shutdown: $log"
+if grep -qx PI_DEMO_DONE "$check"; then
+    for name in mutex rwsem rwsem-inversion-{0,1} rwlock-inversion-{0,1} rwlock three-lock-chain; do
+        need "^DEMO_PASS,$name\$"
+    done
+    need 'MPT_RESULT,.*,(mutex_init_pi|DEFINE_MUTEX_PI),.*,PASS$'
+    need 'RWT_PI_GATE,.*PASS$'
+    need 'RLP_SUITE,0,PASS$'
+    need 'RLP_SUITE,1,PASS$'
+    for permutation in {0..5}; do
+        for placement in 0 1; do
+            [[ $(grep -Ec "RLP_CHAIN,$permutation,$placement,.*PASS\$" "$check") == 1 ]] || fail "Missing or repeated chain: $permutation/$placement"
+        done
+    done
+    printf 'PI DEMO PASS (three locks; 12/12 chains)\n'
+elif [[ ! -v build ]]; then
+    need 'Linux version 5\.10\.274-final-111[[:space:]]'
+    need '^ALL_COMPARISONS_DONE$'
+    need 'CMP_MUTEX_DONE,0$'
+    for mode in 0 1; do
+        for suite in 5 2 3; do need "CMP_RWSEM_DONE,$mode,$suite,0\$"; done
+        for suite in 3 4; do need "CMP_RWLOCK_DONE,$mode,$suite,0\$"; done
+    done
+    printf 'PI DEMO PASS (archived three-lock comparison)\n'
+else
+    fail "Missing PI_DEMO_DONE: $log"
+fi
+printf 'Serial log: %s\n' "$log"
