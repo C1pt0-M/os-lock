@@ -191,12 +191,16 @@ static inline bool rt_mutex_cmpxchg_release(struct rt_mutex *lock,
  */
 static inline void mark_rt_mutex_waiters(struct rt_mutex *lock)
 {
-	unsigned long owner, *p = (unsigned long *) &lock->owner;
+	unsigned long *p = (unsigned long *) &lock->owner;
+	unsigned long owner = READ_ONCE(*p);
+	unsigned long prev;
 
-	do {
-		owner = *p;
-	} while (cmpxchg_relaxed(p, owner,
-				 owner | RT_MUTEX_HAS_WAITERS) != owner);
+	for (;;) {
+		prev = cmpxchg_relaxed(p, owner, owner | RT_MUTEX_HAS_WAITERS);
+		if (prev == owner)
+			break;
+		owner = prev;
+	}
 
 	/* Order the successful waiter-bit RMW, not each failed attempt. */
 	smp_mb__after_atomic();
