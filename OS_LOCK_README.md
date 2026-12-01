@@ -1,6 +1,6 @@
 # Linux 5.10.274 按锁优先级继承
 
-面向计算机系统能力大赛 OS 锁赛题：在 Linux stable `3a323bc22`（5.10.274）上，为内核 **Mutex、rwsem、rwlock** 提供按锁选用的优先级继承（PI）。交付的内核与测试源码冻结于 `290d0b5b8`。`CONFIG_MUTEX_PI`、`CONFIG_RWSEM_PI`、`CONFIG_RWLOCK_PI` 独立、默认关闭；打开开关只提供能力，不替换现有锁。它不是 PREEMPT_RT，也不承诺硬实时或生产环境的最坏时延。
+面向计算机系统能力大赛 OS 锁赛题：在 Linux stable `3a323bc22`（5.10.274）上，为内核 **Mutex、rwsem、rwlock** 提供按锁选用的优先级继承（PI）。首版内核与测试源码冻结于 `290d0b5b8`；`gitee-work` 上的 rwlock PI 正式交付见下文。`CONFIG_MUTEX_PI`、`CONFIG_RWSEM_PI`、`CONFIG_RWLOCK_PI` 独立、默认关闭；打开开关只提供能力，不替换现有锁。它不是 PREEMPT_RT，也不承诺硬实时或生产环境的最坏时延。
 
 ## 架构与代码地图
 
@@ -26,7 +26,15 @@ Mutex 直连 RT-Mutex；rwsem 和 rwlock 共享读者计数、写者 gate、DRAI
 
 上述大小限于普通 x86-64 验收配置，不外推到 Lockdep 等调试配置。
 
-## 核心实测
+## `gitee-work` 的 rwlock PI 正式交付
+
+原生 `rwlock_t` 布局和语义不变；普通 x86-64 配置中为 **8 B**，独立的 `rwlock_pi_t` 为 **40 B**。`CONFIG_RWLOCK_PI` 默认关闭。开启时，等待 RT-Mutex Gate 的任务可以向实际 Gate 持有者捐赠优先级；写者进入 `DRAIN` 后虽仍持 Gate，却**不会向匿名活跃读者捐赠优先级**。加锁接口不可中断。
+
+- **发布顺序**：rwlock PI 和 rwsem PI 共用的 `rwbase_pi_reopen()` 使用全序 `atomic_add_return()`，使快读者即使只读到前一读者更新的计数，也不丢失写者发布。针对性 LKMM 旧读查询从 `Sometimes 1 8` 变为 `Never 0 7`，两个读者成功并读到新值仍可达。
+- **验证**：受控集成的五套配置通过；关闭时不导出或引用七个 rwlock PI 符号。普通与 Lockdep 镜像的 12 条混合 PI 链均通过。前期可靠性 suite 为 45/45、约 1.10 亿次成功加解锁；修复后针对性验证了 rwlock、rwsem 共享路径和四项启动失败清理，未重跑完整矩阵。历史 KASAN 在所执行范围内无报告。第二轮 **11 条 KCSAN 报告**保留（2 条原生 Mutex `on_cpu`、9 条 NO_HZ），不能记为零报告通过。
+- **性能基线**：普通 x86-64/KVM 的历史无竞争读/写中位数（ns/加解锁对）：原生 **12.12 / 6.85**，PI **20.77 / 55.70**。修复后另作配对测量，未观察到稳定退化；各批绝对值不能直接横向比较。源码契约和测试入口见 [rwlock PI 测试](os-lock/rwlock-pi-tests.md)。弱序体系未做实机验证。
+
+## 首版冻结基线实测
 
 统一对照：WSL/KVM、4 vCPU、2 GiB、`kvm-clock`、`slab_nomerge`、无探针；原版、冻结版 000、冻结版 111 各三次独立启动。先按客体汇总，再取三次启动中位数。`111 原生` 与 `111 PI` 使用同一内核、选用不同锁对象。下表不把其它条件的专项成绩混入统一对照。
 
