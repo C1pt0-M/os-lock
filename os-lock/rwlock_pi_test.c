@@ -13,12 +13,19 @@
 #include <linux/mm_types.h>
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
+#include <linux/random.h>
+#include <linux/slab.h>
 #include <net/sock.h>
 
-static int suite, kind = 1, negative;
+static int suite, kind = 1, negative, startup_fault;
+static int startup_nr;
+static unsigned int reliability_secs = 3, reliability_seed = 0x510274;
 module_param(suite, int, 0444);
 module_param(kind, int, 0444);
 module_param(negative, int, 0444);
+module_param(startup_fault, int, 0444);
+module_param(reliability_secs, uint, 0444);
+module_param(reliability_seed, uint, 0444);
 static DEFINE_RWLOCK_PI(static_lock);
 static struct {
 	rwlock_pi_t lock;
@@ -79,12 +86,27 @@ static int check(const char *name, bool ok)
 	return ok ? 0 : -EINVAL;
 }
 
+static int inject_startup_fault(bool *skip_ready)
+{
+	if (!startup_fault)
+		return 0;
+	startup_nr++;
+	if (startup_nr == startup_fault) {
+		pr_info("RLP_STARTUP_FAULT,create,%d\n", startup_nr);
+		return -ENOMEM;
+	}
+	*skip_ready = -startup_nr == startup_fault;
+	if (*skip_ready)
+		pr_info("RLP_STARTUP_FAULT,ready,%d\n", startup_nr);
+	return 0;
+}
+
 struct worker {
 	struct test_lock *lock;
 	struct task_struct *task;
 	struct completion ready, start, done, release;
 	int cpu, priority, at_lock, after;
-	bool write, probe, medium, high, hold;
+	bool write, probe, medium, high, hold, skip_ready, cancelled;
 	int read_try, write_try;
 	u64 wake_ns, request, acquired, finished, cpu_ns;
 };
@@ -97,8 +119,11 @@ static int worker_fn(void *arg)
 	if (w->high)
 		sched_set_fifo(current);
 	w->priority = READ_ONCE(current->prio);
-	complete(&w->ready);
+	if (!w->skip_ready)
+		complete(&w->ready);
 	wait_for_completion(&w->start);
+	if (READ_ONCE(w->cancelled))
+		return 0;
 	task_cputime_adjusted(current, &u0, &k0);
 	w->request = ktime_get_ns();
 	if (w->probe) {
@@ -127,29 +152,41 @@ static int worker_fn(void *arg)
 	complete(&w->done);
 	return 0;
 }
+static void stop(struct worker *w)
+{
+	if (!w->task)
+		return;
+	WRITE_ONCE(w->cancelled, true);
+	complete(&w->start);
+	complete(&w->release);
+	kthread_stop(w->task);
+	put_task_struct(w->task);
+	w->task = NULL;
+}
+
 static int spawn(struct worker *w, int cpu)
 {
+	struct task_struct *task;
+	int ret = inject_startup_fault(&w->skip_ready);
+
+	if (ret)
+		return ret;
 	init_completion(&w->ready);
 	init_completion(&w->start);
 	init_completion(&w->done);
 	init_completion(&w->release);
 	w->cpu = cpu;
-	w->task = kthread_create(worker_fn, w, "rwlock_peer");
-	if (IS_ERR(w->task))
-		return PTR_ERR(w->task);
-	get_task_struct(w->task);
-	kthread_bind(w->task, cpu);
-	wake_up_process(w->task);
-	return wait_for_completion_timeout(&w->ready, 2 * HZ) ? 0 : -ETIMEDOUT;
-}
-static void stop(struct worker *w)
-{
-	if (!w->task || IS_ERR(w->task))
-		return;
-	complete(&w->start);
-	complete(&w->release);
-	kthread_stop(w->task);
-	put_task_struct(w->task);
+	task = kthread_create(worker_fn, w, "rwlock_peer");
+	if (IS_ERR(task))
+		return PTR_ERR(task);
+	w->task = task;
+	get_task_struct(task);
+	kthread_bind(task, cpu);
+	wake_up_process(task);
+	if (wait_for_completion_timeout(&w->ready, 2 * HZ))
+		return 0;
+	stop(w);
+	return -ETIMEDOUT;
 }
 #ifdef CONFIG_RWLOCK_PI
 static bool wait_blocked(struct task_struct *task)
@@ -224,13 +261,13 @@ static int functional(void)
 		ret = check("parallel_readers", ok);
 		if (ret)
 			return ret;
-		pi_write_lock(&l.pi);
 		memset(&p, 0, sizeof(p));
 		p.probe = true;
 		p.lock = &l;
 		ret = spawn(&p, target);
 		if (ret)
 			return ret;
+		pi_write_lock(&l.pi);
 		complete(&p.start);
 		wait_for_completion(&p.done);
 		ok = !p.read_try && !p.write_try;
@@ -275,30 +312,48 @@ struct load_shared {
 	struct test_lock lock;
 	struct completion start;
 	atomic_t readers, writers;
-	u64 start_ns;
-	bool pressure;
+	u64 start_ns, duration_ns, generation, inverse;
+	bool verify_payload, mixed_try, long_readers, migrate;
 	int nr;
 };
 struct load_worker {
 	struct load_shared *s;
 	struct task_struct *task;
 	struct completion done;
-	int id, cpu, peak, bad;
-	u64 ops, maxwait, cpu_ns;
+	int id, cpu, peak, bad, migrations;
+	u64 ops, maxwait, cpu_ns, try_ok, try_fail, drains;
 };
 static int load_fn(void *arg)
 {
 	struct load_worker *w = arg;
 	struct load_shared *s = w->s;
 	bool write = w->id >= s->nr;
+	struct rnd_state rng;
 	u64 u0, k0, u1, k1;
+
+	if (s->mixed_try)
+		prandom_seed_state(&rng, ((u64)reliability_seed << 32) | w->id);
 	wait_for_completion(&s->start);
 	task_cputime_adjusted(current, &u0, &k0);
-	while (s->pressure ?
-		       ktime_get_ns() - s->start_ns < 20ULL * NSEC_PER_SEC :
+	while (s->duration_ns ?
+		       ktime_get_ns() - s->start_ns < s->duration_ns :
 		       w->ops < 25000) {
-		u64 requested = ktime_get_ns();
-		take(&s->lock, write);
+		u64 requested;
+
+		/* Leave chances to claim an idle Gate as well as contended ones. */
+		if (s->mixed_try)
+			usleep_range(25, 75);
+		requested = ktime_get_ns();
+		if (s->mixed_try && (prandom_u32_state(&rng) & 3)) {
+			if (!attempt(&s->lock, write)) {
+				w->try_fail++;
+				cond_resched();
+				continue;
+			}
+			w->try_ok++;
+		} else {
+			take(&s->lock, write);
+		}
 		w->maxwait = max(w->maxwait, ktime_get_ns() - requested);
 		if (write) {
 			if (atomic_inc_return(&s->writers) != 1 ||
@@ -309,7 +364,31 @@ static int load_fn(void *arg)
 			if (atomic_read(&s->writers))
 				w->bad++;
 		}
-		busy(2500);
+		if (s->verify_payload) {
+			if (s->inverse != ~s->generation)
+				w->bad++;
+			if (write)
+				s->inverse = ~++s->generation;
+		}
+		if (s->migrate && !(w->ops & 255)) {
+			int prev = task_cpu(current);
+			int next = cpumask_any_but(cpu_online_mask, prev);
+
+			if (!set_cpus_allowed_ptr(current, cpumask_of(next)) &&
+			    task_cpu(current) == next)
+				w->migrations++;
+			else
+				w->bad++;
+		}
+		if (s->long_readers && !write) {
+			usleep_range(500, 1000);
+#ifdef CONFIG_RWLOCK_PI
+			if (atomic_read(&s->lock.pi.readers) > 0)
+				w->drains++;
+#endif
+		} else {
+			busy(2500);
+		}
 		if (write)
 			atomic_dec(&s->writers);
 		else
@@ -323,30 +402,40 @@ static int load_fn(void *arg)
 	complete(&w->done);
 	return 0;
 }
+static int start_load_worker(struct load_shared *s, struct load_worker *w,
+			     int id, int cpu)
+{
+	w->s = s;
+	w->id = id;
+	w->cpu = cpu;
+	init_completion(&w->done);
+	w->task = kthread_create(load_fn, w, "rlp_load/%d", id);
+	if (IS_ERR(w->task))
+		return PTR_ERR(w->task);
+	get_task_struct(w->task);
+	if (!s->migrate)
+		kthread_bind(w->task, cpu);
+	wake_up_process(w->task);
+	return 0;
+}
+
 static int pressure_or_load(bool pressure)
 {
 	const int mixes[] = { 8, 7, 4, 0 };
 	int mix;
 	for (mix = 0; mix < (pressure ? 1 : 4); mix++) {
-		struct load_shared s = { .pressure = pressure,
-					 .nr = pressure ? 4 : mixes[mix] };
+		struct load_shared s = {
+			.duration_ns = pressure ? 20ULL * NSEC_PER_SEC : 0,
+			.nr = pressure ? 4 : mixes[mix],
+		};
 		struct load_worker w[8] = {};
 		int i, cpu = 0, n, bad = 0, peak = 0;
 		u64 elapsed, total = 0, cpu_total = 0;
 		init_lock(&s.lock);
 		init_completion(&s.start);
 		for (i = 0; i < 8; i++) {
-			w[i].s = &s;
-			w[i].id = i;
-			w[i].cpu = cpu;
-			init_completion(&w[i].done);
-			w[i].task = kthread_create(load_fn, &w[i],
-						   "rlp_load/%d", i);
-			if (IS_ERR(w[i].task))
+			if (start_load_worker(&s, &w[i], i, cpu))
 				break;
-			get_task_struct(w[i].task);
-			kthread_bind(w[i].task, cpu);
-			wake_up_process(w[i].task);
 			cpu = cpumask_next(cpu, cpu_online_mask);
 			if (cpu >= nr_cpu_ids)
 				cpu = 0;
@@ -377,6 +466,110 @@ static int pressure_or_load(bool pressure)
 	}
 	return 0;
 }
+#ifdef CONFIG_RWLOCK_PI
+static int reliability(void)
+{
+	static const struct {
+		const char *name;
+		int nr, nw;
+		bool long_readers, mixed_try, migrate;
+	} cases[] = {
+		{ "1r1w", 1, 1 }, { "4r4w", 4, 4 }, { "8r1w", 8, 1 },
+		{ "1r8w", 1, 8 }, { "8r8w", 8, 8 }, { "writers", 0, 8 },
+		{ "long_readers", 8, 1, .long_readers = true },
+		{ "mixed_try", 8, 8, .mixed_try = true },
+		{ "migration", 4, 4, .migrate = true },
+	};
+	int c;
+
+	if (kind != 1 || num_online_cpus() < 2)
+		return -EOPNOTSUPP;
+	if (!reliability_secs || reliability_secs > 60)
+		return -EINVAL;
+	pr_info("RLP_R2_CONFIG,seed=%u,seconds=%u\n",
+		reliability_seed, reliability_secs);
+	for (c = 0; c < ARRAY_SIZE(cases); c++) {
+		struct {
+			struct load_shared s;
+			struct load_worker w[16];
+		} *run = kzalloc(sizeof(*run), GFP_KERNEL);
+		struct load_shared *s;
+		int cpu, n, i, idle, bad = 0, moved[2] = {};
+		u64 try_ok[2] = {}, try_fail[2] = {}, drains = 0, writes = 0;
+		bool read_ok, write_ok;
+
+		if (!run)
+			return -ENOMEM;
+		s = &run->s;
+		s->nr = cases[c].nr;
+		s->duration_ns = (u64)reliability_secs * NSEC_PER_SEC;
+		s->verify_payload = true;
+		s->inverse = ~0ULL;
+		s->long_readers = cases[c].long_readers;
+		s->mixed_try = cases[c].mixed_try;
+		s->migrate = cases[c].migrate;
+		init_lock(&s->lock);
+		idle = atomic_read(&s->lock.pi.readers);
+		init_completion(&s->start);
+		cpu = cpumask_first(cpu_online_mask);
+		for (n = 0; n < s->nr + cases[c].nw; n++) {
+			if (start_load_worker(s, &run->w[n], n, cpu))
+				break;
+			cpu = cpumask_next(cpu, cpu_online_mask);
+			if (cpu >= nr_cpu_ids)
+				cpu = cpumask_first(cpu_online_mask);
+		}
+		s->start_ns = ktime_get_ns();
+		complete_all(&s->start);
+		for (i = 0; i < n; i++) {
+			struct load_worker *w = &run->w[i];
+			bool write = i >= s->nr;
+
+			wait_for_completion(&w->done);
+			kthread_stop(w->task);
+			put_task_struct(w->task);
+			bad += w->bad + !w->ops;
+			if (write)
+				writes += w->ops;
+			try_ok[write] += w->try_ok;
+			try_fail[write] += w->try_fail;
+			moved[write] += w->migrations;
+			drains += w->drains;
+			pr_info("RLP_R2_WORK,%s,%d,%d,%llu,%llu,%llu,%llu,%d,%llu,%d\n",
+				cases[c].name, i, write, w->ops, w->maxwait,
+				w->try_ok, w->try_fail, w->migrations, w->drains,
+				w->bad);
+		}
+		bad += n != s->nr + cases[c].nw || atomic_read(&s->readers) ||
+		       atomic_read(&s->writers) || s->generation != writes ||
+		       s->inverse != ~s->generation;
+		bad += s->mixed_try && (!try_ok[0] || !try_ok[1] ||
+					!try_fail[0] || !try_fail[1]);
+		bad += s->migrate && (!moved[0] || !moved[1]);
+		bad += s->long_readers && !drains;
+		if (!bad) {
+			read_ok = attempt(&s->lock, false);
+			if (read_ok)
+				drop(&s->lock, false);
+			write_ok = attempt(&s->lock, true);
+			if (write_ok)
+				drop(&s->lock, true);
+			bad += !read_ok || !write_ok;
+		}
+		bad += atomic_read(&s->lock.pi.readers) != idle ||
+		       (unsigned long)READ_ONCE(s->lock.pi.gate.owner) != RT_MUTEX_PI_TAG ||
+		       !RB_EMPTY_ROOT(&s->lock.pi.gate.waiters.rb_root) ||
+		       rb_first_cached(&s->lock.pi.gate.waiters) != NULL;
+		pr_info("RLP_R2_CASE,%s,%d,%d,%llu,%d\n", cases[c].name,
+			s->nr, cases[c].nw, ktime_get_ns() - s->start_ns, bad);
+		kfree(run);
+		if (bad)
+			return -EINVAL;
+	}
+	return 0;
+}
+#endif
+
 static int uncontended(void)
 {
 	struct test_lock l;
@@ -506,6 +699,7 @@ struct chain_peer {
 	struct task_struct *task;
 	struct completion ready, done;
 	int level, cpu, base, boost, after_inner, after_outer;
+	bool skip_ready;
 };
 static int chain_fn(void *arg)
 {
@@ -518,7 +712,8 @@ static int chain_fn(void *arg)
 	p->base = READ_ONCE(current->prio);
 	if (own < 2)
 		chain_take(p->s, p->s->order[own + 1]);
-	complete(&p->ready);
+	if (!p->skip_ready)
+		complete(&p->ready);
 	chain_take(p->s, p->s->order[own]);
 	p->boost = READ_ONCE(current->prio);
 	chain_drop(p->s, p->s->order[own]);
@@ -538,7 +733,7 @@ static int chains(void)
 		for (placement = 0; placement < 2; placement++) {
 			struct chain s;
 			struct chain_peer p[3] = {};
-			int i, base, boost, after;
+			int i, base, boost, after, started = 0, ret = 0;
 			bool ok = true;
 			/* Each permutation has an independent class hierarchy. */
 			static struct lock_class_key keys[6][3];
@@ -555,29 +750,46 @@ static int chains(void)
 				p[i].cpu = placement && num_online_cpus() > 1 ?
 						   1 :
 						   0;
+				ret = inject_startup_fault(&p[i].skip_ready);
+				if (ret)
+					break;
 				init_completion(&p[i].ready);
 				init_completion(&p[i].done);
 				p[i].task = kthread_create(chain_fn, &p[i],
 							   "rlp_chain/%d", i);
-				if (IS_ERR(p[i].task))
-					return PTR_ERR(p[i].task);
+				if (IS_ERR(p[i].task)) {
+					ret = PTR_ERR(p[i].task);
+					break;
+				}
 				get_task_struct(p[i].task);
 				kthread_bind(p[i].task, p[i].cpu);
+				started++;
 				wake_up_process(p[i].task);
-				ok &= wait_for_completion_timeout(&p[i].ready,
-								  2 * HZ) != 0;
-				ok &= wait_blocked(p[i].task);
+				if (!wait_for_completion_timeout(&p[i].ready, 2 * HZ) ||
+				    !wait_blocked(p[i].task)) {
+					ret = -ETIMEDOUT;
+					break;
+				}
 			}
 			boost = READ_ONCE(current->prio);
-			ok &= boost == 49 && READ_ONCE(p[0].task->prio) == 49 &&
-			      READ_ONCE(p[1].task->prio) == 49;
+			if (!ret)
+				ok &= boost == 49 && READ_ONCE(p[0].task->prio) == 49 &&
+				      READ_ONCE(p[1].task->prio) == 49;
+			/* Unblock the chain before joining any task that can be on it. */
 			chain_drop(&s, s.order[0]);
 			after = READ_ONCE(current->prio);
-			for (i = 0; i < 3; i++) {
+			for (i = 0; i < started; i++) {
 				ok &= wait_for_completion_timeout(&p[i].done,
 								  2 * HZ) != 0;
 				kthread_stop(p[i].task);
 				put_task_struct(p[i].task);
+			}
+			mutex_destroy(&s.mutex);
+			if (ret) {
+				ok &= after == base;
+				pr_info("RLP_CHAIN_CLEANUP,%d,%d,%d/%d,%s\n",
+					ret, started, base, after, ok ? "PASS" : "FAIL");
+				return ok ? ret : -EINVAL;
 			}
 			ok &= after == base && p[0].boost == 49 &&
 			      p[1].boost == 49 && p[0].after_inner == 49 &&
@@ -589,7 +801,6 @@ static int chains(void)
 				p[0].boost, p[0].after_inner, p[0].after_outer,
 				p[1].base, p[1].boost, p[1].after_inner,
 				p[1].after_outer, ok ? "PASS" : "FAIL");
-			mutex_destroy(&s.mutex);
 			if (!ok)
 				return -EINVAL;
 		}
@@ -623,8 +834,10 @@ static int gate_cases(void)
 					return ret;
 				if (m) {
 					ret = spawn(&medium, 0);
-					if (ret)
+					if (ret) {
+						stop(&h);
 						return ret;
+					}
 				}
 				base = READ_ONCE(current->prio);
 				take(&l, true);
@@ -655,21 +868,37 @@ static int gate_cases(void)
 	{
 		struct test_lock l;
 		struct worker w = { .lock = &l, .write = true, .high = true };
+		struct worker p = { .lock = &l, .probe = true };
 		int base = READ_ONCE(current->prio), ret;
-		bool ok;
+		int target = num_online_cpus() > 1 ? 1 : 0;
+		bool ok, closed;
+
 		init_lock(&l);
-		ret = spawn(&w, num_online_cpus() > 1 ? 1 : 0);
+		ret = spawn(&w, target);
 		if (ret)
 			return ret;
+		ret = spawn(&p, target);
+		if (ret) {
+			stop(&w);
+			return ret;
+		}
 		take(&l, false);
 		complete(&w.start);
 		ok = wait_blocked(w.task) &&
+		     atomic_read(&l.pi.readers) == 1 &&
 		     !READ_ONCE(w.task->pi_blocked_on) &&
 		     READ_ONCE(current->prio) == base;
+		complete(&p.start);
+		closed = wait_for_completion_timeout(&p.done, 2 * HZ) &&
+			 !p.read_try && !p.write_try;
 		drop(&l, false);
 		wait_for_completion(&w.done);
 		stop(&w);
-		return check("drain_no_reader_donation", ok);
+		stop(&p);
+		ret = check("drain_no_reader_donation", ok);
+		if (ret)
+			return ret;
+		return check("drain_excludes_new_trylocks", closed);
 	}
 }
 static rwlock_pi_t irq_negative_lock;
@@ -817,6 +1046,11 @@ static int __init test_init(void)
 	case 6:
 		ret = 0;
 		break;
+#ifdef CONFIG_RWLOCK_PI
+	case 7:
+		ret = reliability();
+		break;
+#endif
 	default:
 		ret = -EINVAL;
 	}
