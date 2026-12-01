@@ -1,0 +1,63 @@
+C FSlowUnlockReachability
+{ int b=64; int q=0; int wake=0; }
+P0(int *b, int *q, int *wake, spinlock_t *lb)
+{
+ int next=0;
+ int fast=cmpxchg_release(b,64,0);
+ if (fast!=64) {
+  spin_lock(lb);
+  next=*q;
+  if (next==80) {
+   *b=1;
+  }
+  spin_unlock(lb);
+  if (next==80) {
+   WRITE_ONCE(*wake,80);
+  }
+ }
+}
+P1(int *b, int *q, int *wake, spinlock_t *lb)
+{
+ int first=-1;
+ int queued_top=0;
+ int again=-1;
+ int woken=0;
+ int last=-1;
+ int top=0;
+ int claim=-1;
+ int got=0;
+ int fast=cmpxchg_acquire(b,0,80);
+ if (fast!=0) {
+  spin_lock(lb);
+  first=cmpxchg_relaxed(b,64,65);
+  if (first==64) {
+   smp_mb__after_atomic();
+   smp_mb();
+   *q=80;
+   queued_top=*q;
+   again=cmpxchg_relaxed(b,65,65);
+   if (again==65) {
+    smp_mb__after_atomic();
+   }
+  }
+  spin_unlock(lb);
+  if (again==65) {
+   woken=READ_ONCE(*wake);
+   if (woken==80) {
+    spin_lock(lb);
+    last=cmpxchg_relaxed(b,1,1);
+    if (last==1) {
+     smp_mb__after_atomic();
+     top=*q;
+     if (top==80) {
+      *q=0;
+      claim=xchg_acquire(b,80);
+      got=1;
+     }
+    }
+    spin_unlock(lb);
+   }
+  }
+ }
+}
+exists (1:fast=64 /\ 1:first=64 /\ 1:queued_top=80 /\ 1:again=65 /\ 0:fast=65 /\ 0:next=80 /\ 1:woken=80 /\ 1:last=1 /\ 1:top=80 /\ 1:claim=1 /\ 1:got=1 /\ b=80 /\ q=0)

@@ -1,0 +1,33 @@
+C QueueHeadAccept
+{ int b=65; int q=48; int queued=1; }
+
+P0(int *b, int *q, spinlock_t *lb)
+{
+ spin_lock(lb);
+ int wake = *q;
+ *b = 1;
+ spin_unlock(lb);
+}
+
+P1(int *b, int *q, int *queued, spinlock_t *lb)
+{
+ int top = 0;
+ int old = -1;
+ int ret = 0;
+ spin_lock(lb);
+ int sample = READ_ONCE(*b);
+ int mark = cmpxchg_relaxed(b, sample, sample | 1);
+ smp_mb__after_atomic();
+ int owner = READ_ONCE(*b);
+ if (owner == 1) {
+  top = *q;
+  if (top == 48) {
+   *queued = 0;
+   old = xchg_acquire(b, 49);
+   ret = 1;
+  }
+ }
+ spin_unlock(lb);
+}
+
+exists (1:top=48 /\ 1:old=1 /\ 1:ret=1 /\ b=49 /\ queued=0)
