@@ -1136,10 +1136,10 @@ index ca6fb4890..ee248531a 100644
   */
 diff --git a/kernel/locking/rwbase_pi.c b/kernel/locking/rwbase_pi.c
 new file mode 100644
-index 000000000..a670ad71a
+index 000000000..551951e13
 --- /dev/null
 +++ b/kernel/locking/rwbase_pi.c
-@@ -0,0 +1,135 @@
+@@ -0,0 +1,138 @@
 +// SPDX-License-Identifier: GPL-2.0
 +#include <linux/sched.h>
 +#include <linux/sched/debug.h>
@@ -1212,8 +1212,11 @@ index 000000000..a670ad71a
 +
 +static void rwbase_pi_reopen(atomic_t *readers, int delta)
 +{
-+	/* Preserve concurrent reader exits; publish to fast-path readers. */
-+	atomic_add_return_release(delta, readers);
++	/*
++	 * Preserve concurrent exits and publish through intervening reader
++	 * RMWs: a fast reader's acquire need not read directly from reopen.
++	 */
++	atomic_add_return(delta, readers);
 +}
 +
 +int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state)

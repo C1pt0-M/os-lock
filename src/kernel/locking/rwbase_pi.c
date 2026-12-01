@@ -70,8 +70,11 @@ static bool rwbase_pi_finish_drain(atomic_t *readers)
 
 static void rwbase_pi_reopen(atomic_t *readers, int delta)
 {
-	/* Preserve concurrent reader exits; publish to fast-path readers. */
-	atomic_add_return_release(delta, readers);
+	/*
+	 * Preserve concurrent exits and publish through intervening reader
+	 * RMWs: a fast reader's acquire need not read directly from reopen.
+	 */
+	atomic_add_return(delta, readers);
 }
 
 int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state)
