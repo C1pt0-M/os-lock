@@ -1,0 +1,55 @@
+C W2ReceiveGuardedNonHead
+{ int b=16; int closed=0; int q=0; int queued=0; }
+P0(int *b, int *p)
+{
+ WRITE_ONCE(*p,1);
+ int u=cmpxchg_release(b,16,0);
+}
+P1(int *b, int *q, int *fp, spinlock_t *lb)
+{
+ spin_lock(lb);
+ int m=cmpxchg_relaxed(b,0,1);
+ smp_mb__after_atomic();
+ int take=xchg_acquire(b,64);
+ spin_unlock(lb);
+ WRITE_ONCE(*fp,1);
+ spin_lock(lb);
+ int rq=*q;
+ if (rq!=0) { *b=1; }
+ spin_unlock(lb);
+}
+P2(int *b, int *p, int *fp, int *closed, int *q, int *queued, spinlock_t *lb)
+{
+ int top=0;
+ int old=-1;
+ int got=0;
+ int d=-1;
+ int f=-1;
+ WRITE_ONCE(*closed,1);
+ smp_mb();
+ spin_lock(lb);
+ int first=cmpxchg_relaxed(b,64,65);
+ smp_mb__after_atomic();
+ *q=32;
+ *queued=1;
+ spin_unlock(lb);
+ spin_lock(lb);
+ int last=cmpxchg_relaxed(b,1,1);
+ smp_mb__after_atomic();
+ int owner=READ_ONCE(*b);
+ if (owner==1) {
+  top=*q;
+  if (top==48) {
+   *queued=0;
+   old=xchg_acquire(b,49);
+   got=1;
+  }
+ }
+ spin_unlock(lb);
+ if (got==1) {
+  d=READ_ONCE(*p);
+  f=READ_ONCE(*fp);
+ }
+}
+filter (0:u=16 /\ 1:m=0 /\ 1:take=1 /\ 2:first=64 /\ 2:last=1)
+exists (2:top=32 /\ (2:got=1 \/ 2:old!=-1 \/ queued=0 \/ b=48 \/ b=49 \/ 2:d!=-1 \/ 2:f!=-1))

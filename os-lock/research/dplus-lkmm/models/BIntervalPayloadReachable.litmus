@@ -1,0 +1,65 @@
+C BIntervalPayloadReachable
+{ int b=65; int q=48; int closed=1; }
+P0(int *p)
+{
+ WRITE_ONCE(*p,1);
+}
+P1(int *b, int *fp, int *q, spinlock_t *lb)
+{
+ int fs=0;
+ WRITE_ONCE(*fp,1);
+ spin_lock(lb);
+ int rq=*q;
+ if (rq==48) { *b=1; fs=1; }
+ spin_unlock(lb);
+}
+P2(int *b, int *p, int *fp, int *q, spinlock_t *lb)
+{
+ int got=0;
+ int d=-1;
+ int f=-1;
+ spin_lock(lb);
+ int last=xchg_relaxed(b,1);
+ smp_mb__after_atomic();
+ int top=*q;
+ if (top==48) {
+  *q=0;
+  int old=xchg_acquire(b,48);
+  got=1;
+ }
+ spin_unlock(lb);
+ if (got==1) {
+  d=READ_ONCE(*p);
+  f=READ_ONCE(*fp);
+ }
+}
+P3(int *b, int *q, int *closed, spinlock_t *lb)
+{
+ int got=0;
+ int ret=0;
+ int gate=-1;
+ int put=-1;
+ spin_lock(lb);
+ int m=xchg_relaxed(b,1);
+ smp_mb__after_atomic();
+ int top=*q;
+ if (top==48) {
+  int t=xchg_acquire(b,81);
+  got=1;
+ }
+ spin_unlock(lb);
+ if (got==1) {
+  smp_mb();
+  gate=smp_load_acquire(closed);
+  if (gate==1) {
+   put=cmpxchg_release(b,80,0);
+   if (put==81) {
+    spin_lock(lb);
+    int rem=*q;
+    if (rem==48) { *b=1; ret=1; }
+    spin_unlock(lb);
+   }
+  }
+ }
+}
+exists (1:fs=1 /\ 3:m=1 /\ 3:ret=1 /\ 2:last=1 /\ 2:got=1 /\ 2:d=1 /\ 2:f=1)

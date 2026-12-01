@@ -1,0 +1,58 @@
+C BIntervalWitness
+{ int b=65; int q=48; int closed=1; }
+P0(int *b, int *q, spinlock_t *lb)
+{
+ int fs=0;
+ spin_lock(lb);
+ int top=*q;
+ if (top==48) { *b=1; fs=1; }
+ spin_unlock(lb);
+}
+P1(int *b, int *q, int *closed, spinlock_t *lb)
+{
+ int got=0;
+ int ret=0;
+ int put=-1;
+ int gate=-1;
+ spin_lock(lb);
+ int m=cmpxchg_relaxed(b,1,1);
+ smp_mb__after_atomic();
+ if (m==1) {
+  int top=*q;
+  if (top==48) {
+   int t=xchg_acquire(b,81);
+   got=1;
+  }
+ }
+ spin_unlock(lb);
+ if (got==1) {
+  smp_mb();
+  gate=smp_load_acquire(closed);
+  if (gate==1) {
+   put=cmpxchg_release(b,80,0);
+   if (put==81) {
+    spin_lock(lb);
+    int rem=*q;
+    if (rem==48) { *b=1; ret=1; }
+    spin_unlock(lb);
+   }
+  }
+ }
+}
+P2(int *b, int *q, spinlock_t *lb)
+{
+ int got=0;
+ spin_lock(lb);
+ int last=cmpxchg_relaxed(b,1,1);
+ smp_mb__after_atomic();
+ if (last==1) {
+  int top=*q;
+  if (top==48) {
+   *q=0;
+   int old=xchg_acquire(b,48);
+   got=1;
+  }
+ }
+ spin_unlock(lb);
+}
+exists (0:fs=1 /\ 1:got=1 /\ 1:ret=1 /\ 1:put=81 /\ 1:gate=1 /\ 2:got=1)

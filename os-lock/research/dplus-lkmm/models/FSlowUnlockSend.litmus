@@ -1,0 +1,34 @@
+C FSlowUnlockSend
+{ int b=16; int closed=0; int q=0; }
+P0(int *b, int *p)
+{
+ WRITE_ONCE(*p,1);
+ int u=cmpxchg_release(b,16,0);
+}
+P1(int *b, int *q, spinlock_t *lb)
+{
+ spin_lock(lb);
+ int m=cmpxchg_relaxed(b,0,1);
+ smp_mb__after_atomic();
+ int take=xchg_acquire(b,64);
+ spin_unlock(lb);
+ int put=cmpxchg_release(b,64,0);
+ spin_lock(lb);
+ int rq=*q;
+ if (rq==48) { *b=1; }
+ spin_unlock(lb);
+}
+P2(int *b, int *closed, int *q, spinlock_t *lb)
+{
+ WRITE_ONCE(*closed,1);
+ smp_mb();
+ spin_lock(lb);
+ int first=cmpxchg_relaxed(b,64,65);
+ smp_mb__after_atomic();
+ *q=48;
+ int queued=cmpxchg_relaxed(b,65,65);
+ smp_mb__after_atomic();
+ spin_unlock(lb);
+}
+filter (0:u=16 /\ 1:m=0 /\ 1:take=1 /\ 1:put=65 /\ 2:first=64 /\ 2:queued=65)
+exists (1:rq=0 \/ b!=1)
