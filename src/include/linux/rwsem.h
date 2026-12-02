@@ -158,12 +158,24 @@ extern void __init_rwsem_pi(struct rw_semaphore *sem, const char *name,
 #define DECLARE_RWSEM_PI(name)	DECLARE_RWSEM(name)
 #endif
 
-/* Heuristic for an incompatible holder or waiter, not a wait-queue query. */
+/*
+ * Heuristic meant to be called by a current holder to check whether another
+ * task is waiting for the rwsem (a draining writer for readers, or a gate
+ * waiter when a writer holds the lock).
+ */
 static inline int rwsem_is_contended(struct rw_semaphore *sem)
 {
 #ifdef CONFIG_RWSEM_PI
-	if (rwsem_uses_pi(sem))
-		return atomic_read(&sem->pi.readers) > 0;
+	if (rwsem_uses_pi(sem)) {
+		int count = atomic_read(&sem->pi.readers);
+
+		if (count < 0)
+			return 0;
+		if (count > 0 && count != RWSEM_PI_WRITER_BIAS)
+			return 1;
+		return ((unsigned long)READ_ONCE(sem->pi.gate.owner) &
+			RT_MUTEX_HAS_WAITERS) != 0;
+	}
 #endif
 	return !list_empty(&sem->wait_list);
 }

@@ -64,13 +64,15 @@ index bc20db59f..432333f42 100644
   * mutex_is_locked - is the mutex locked
   * @lock: the mutex to be queried
 diff --git a/include/linux/rtmutex.h b/include/linux/rtmutex.h
-index 6fd615a0e..41e0f9977 100644
+index 6fd615a0e..3e1c081f3 100644
 --- a/include/linux/rtmutex.h
 +++ b/include/linux/rtmutex.h
-@@ -27,10 +27,23 @@ extern int max_lock_depth; /* for sysctl */
+@@ -27,10 +27,25 @@ extern int max_lock_depth; /* for sysctl */
   *              caches top-waiter (leftmost node).
   * @owner:	the mutex owner
   */
++#define RT_MUTEX_HAS_WAITERS	1UL
++
 +#if defined(CONFIG_MUTEX_PI) || defined(CONFIG_RWSEM_PI) || defined(CONFIG_RWLOCK_PI)
 +/* Immutable for a published lock; does not mean the lock is held. */
 +#define RT_MUTEX_PI_TAG		8UL
@@ -91,7 +93,7 @@ index 6fd615a0e..41e0f9977 100644
  #ifdef CONFIG_DEBUG_RT_MUTEXES
  	int			save_state;
  	const char		*name, *file;
-@@ -82,13 +95,16 @@ do { \
+@@ -82,13 +97,16 @@ do { \
  #define __DEP_MAP_RT_MUTEX_INITIALIZER(mutexname)
  #endif
  
@@ -110,7 +112,7 @@ index 6fd615a0e..41e0f9977 100644
  #define DEFINE_RT_MUTEX(mutexname) \
  	struct rt_mutex mutexname = __RT_MUTEX_INITIALIZER(mutexname)
  
-@@ -100,7 +116,7 @@ do { \
+@@ -100,7 +118,7 @@ do { \
   */
  static inline int rt_mutex_is_locked(struct rt_mutex *lock)
  {
@@ -184,7 +186,7 @@ index 000000000..13db26038
 +#endif
 +#endif
 diff --git a/include/linux/rwsem.h b/include/linux/rwsem.h
-index debdd9c3a..2f10053af 100644
+index debdd9c3a..3bddec0ed 100644
 --- a/include/linux/rwsem.h
 +++ b/include/linux/rwsem.h
 @@ -17,6 +17,11 @@
@@ -248,16 +250,10 @@ index debdd9c3a..2f10053af 100644
  	return atomic_long_read(&sem->count) != 0;
  }
  
-@@ -110,14 +139,32 @@ do {								\
+@@ -110,14 +139,44 @@ do {								\
  	__init_rwsem((sem), #sem, &__key);			\
  } while (0)
  
--/*
-- * This is the same regardless of which rwsem implementation that is being used.
-- * It is just a heuristic meant to be called by somebody alreadying holding the
-- * rwsem to see if somebody from an incompatible type is wanting access to the
-- * lock.
-- */
 +#ifdef CONFIG_RWSEM_PI
 +extern void __init_rwsem_pi(struct rw_semaphore *sem, const char *name,
 +			   struct lock_class_key *key);
@@ -277,17 +273,33 @@ index debdd9c3a..2f10053af 100644
 +#define DECLARE_RWSEM_PI(name)	DECLARE_RWSEM(name)
 +#endif
 +
-+/* Heuristic for an incompatible holder or waiter, not a wait-queue query. */
+ /*
+- * This is the same regardless of which rwsem implementation that is being used.
+- * It is just a heuristic meant to be called by somebody alreadying holding the
+- * rwsem to see if somebody from an incompatible type is wanting access to the
+- * lock.
++ * Heuristic meant to be called by a current holder to check whether another
++ * task is waiting for the rwsem (a draining writer for readers, or a gate
++ * waiter when a writer holds the lock).
+  */
  static inline int rwsem_is_contended(struct rw_semaphore *sem)
  {
 +#ifdef CONFIG_RWSEM_PI
-+	if (rwsem_uses_pi(sem))
-+		return atomic_read(&sem->pi.readers) > 0;
++	if (rwsem_uses_pi(sem)) {
++		int count = atomic_read(&sem->pi.readers);
++
++		if (count < 0)
++			return 0;
++		if (count > 0 && count != RWSEM_PI_WRITER_BIAS)
++			return 1;
++		return ((unsigned long)READ_ONCE(sem->pi.gate.owner) &
++			RT_MUTEX_HAS_WAITERS) != 0;
++	}
 +#endif
  	return !list_empty(&sem->wait_list);
  }
  
-@@ -198,14 +245,18 @@ do {								\
+@@ -198,14 +257,18 @@ do {								\
   * [ This API should be avoided as much as possible - the
   *   proper abstraction for this case is completions. ]
   */
@@ -1105,10 +1117,19 @@ index 9cfe7f0aa..c1d4b98e3 100644
  	raw_spin_unlock_irq(&lock->wait_lock);
  
 diff --git a/kernel/locking/rtmutex_common.h b/kernel/locking/rtmutex_common.h
-index ca6fb4890..ee248531a 100644
+index ca6fb4890..79376c344 100644
 --- a/kernel/locking/rtmutex_common.h
 +++ b/kernel/locking/rtmutex_common.h
-@@ -109,7 +109,7 @@ static inline struct task_struct *rt_mutex_owner(struct rt_mutex *lock)
+@@ -101,15 +101,14 @@ task_top_pi_waiter(struct task_struct *p)
+ #endif
+ 
+ /*
+- * lock->owner state tracking:
++ * lock->owner state tracking (RT_MUTEX_HAS_WAITERS is defined in rtmutex.h):
+  */
+-#define RT_MUTEX_HAS_WAITERS	1UL
+ 
+ static inline struct task_struct *rt_mutex_owner(struct rt_mutex *lock)
  {
  	unsigned long owner = (unsigned long) READ_ONCE(lock->owner);
  
@@ -1117,7 +1138,7 @@ index ca6fb4890..ee248531a 100644
  }
  
  /*
-@@ -127,6 +127,16 @@ enum rtmutex_chainwalk {
+@@ -127,6 +126,16 @@ enum rtmutex_chainwalk {
  	RT_MUTEX_FULL_CHAINWALK,
  };
  
