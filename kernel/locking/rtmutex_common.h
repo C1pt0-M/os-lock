@@ -101,9 +101,8 @@ task_top_pi_waiter(struct task_struct *p)
 #endif
 
 /*
- * lock->owner state tracking:
+ * lock->owner state tracking (RT_MUTEX_HAS_WAITERS is defined in rtmutex.h):
  */
-#define RT_MUTEX_HAS_WAITERS	1UL
 
 static inline struct task_struct *rt_mutex_owner(struct rt_mutex *lock)
 {

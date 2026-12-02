@@ -428,9 +428,11 @@ static int check_pi_drain(int cpu)
 	base = READ_ONCE(current->prio);
 	parallel = !start_peer(&r, cpu) &&
 		   wait_for_completion_timeout(&r.finished, WAIT_TIME) &&
-		   atomic_read(&sem.pi.readers) == RWSEM_PI_READER_BIAS + 2;
+		   atomic_read(&sem.pi.readers) == RWSEM_PI_READER_BIAS + 2 &&
+		   !rwsem_is_contended(&sem);
 	drain = parallel && !start_peer(&w, cpu) && blocked_on_sem(&w) &&
 		atomic_read(&sem.pi.readers) == 2 &&
+		rwsem_is_contended(&sem) &&
 		gate_owner(&sem) == w.task && !READ_ONCE(w.task->pi_blocked_on);
 	reader_prio = parallel ? READ_ONCE(r.task->prio) : -1;
 	owner_prio = READ_ONCE(current->prio);
@@ -477,7 +479,9 @@ static int check_pi_gate(int cpu, bool write, int state, const char *name)
 	init_rwsem_pi(&sem);
 	down_write(&sem);
 	base = READ_ONCE(current->prio);
-	blocked = !start_peer(&h, cpu) && real_pi_edge(&h, current);
+	blocked = !rwsem_is_contended(&sem) &&
+		  !start_peer(&h, cpu) && real_pi_edge(&h, current) &&
+		  rwsem_is_contended(&sem);
 	held = READ_ONCE(current->prio);
 	pass = blocked;
 	if (pass && cancel) {
@@ -493,6 +497,7 @@ static int check_pi_gate(int cpu, bool write, int state, const char *name)
 		raw_spin_unlock_irqrestore(&current->pi_lock, flags);
 		pass = pass && clean && !READ_ONCE(h.task->pi_blocked_on) &&
 		       atomic_read(&sem.pi.readers) == RWSEM_PI_WRITER_BIAS &&
+		       !rwsem_is_contended(&sem) &&
 		       gate_owner(&sem) == current && READ_ONCE(current->prio) == base;
 	}
 	if (pass && !cancel) {
@@ -974,12 +979,14 @@ static int uncontended(void)
 static int check_pi_helpers(void)
 {
 	struct rw_semaphore sem;
-	const struct { int count; bool locked, contended; } states[] = {
-		{ RWSEM_PI_READER_BIAS, false, false },
-		{ RWSEM_PI_READER_BIAS + 2, true, false },
-		{ 2, true, true },
-		{ 0, true, false },
-		{ RWSEM_PI_WRITER_BIAS, true, true },
+	const struct { int count; unsigned long gate_owner; bool locked, contended; } states[] = {
+		{ RWSEM_PI_READER_BIAS, RT_MUTEX_PI_TAG, false, false },
+		{ RWSEM_PI_READER_BIAS + 2, RT_MUTEX_PI_TAG, true, false },
+		{ 2, RT_MUTEX_PI_TAG, true, true },
+		{ 0, RT_MUTEX_PI_TAG, true, false },
+		{ 0, RT_MUTEX_PI_TAG | RT_MUTEX_HAS_WAITERS, true, true },
+		{ RWSEM_PI_WRITER_BIAS, RT_MUTEX_PI_TAG, true, false },
+		{ RWSEM_PI_WRITER_BIAS, RT_MUTEX_PI_TAG | RT_MUTEX_HAS_WAITERS, true, true },
 	};
 	bool pass = true;
 	int i;
@@ -988,10 +995,12 @@ static int check_pi_helpers(void)
 	/* Private fixture: includes DRAIN(0), which is transient on real locks. */
 	for (i = 0; i < ARRAY_SIZE(states); i++) {
 		atomic_set(&sem.pi.readers, states[i].count);
+		WRITE_ONCE(sem.pi.gate.owner, (struct task_struct *)states[i].gate_owner);
 		pass &= rwsem_is_locked(&sem) == states[i].locked &&
 			rwsem_is_contended(&sem) == states[i].contended;
-		pr_info("RWT_PI_STATE,%d,%d,%d,%d\n", i, states[i].count,
-			rwsem_is_locked(&sem), rwsem_is_contended(&sem));
+		pr_info("RWT_PI_STATE,%d,%d,%lu,%d,%d\n", i, states[i].count,
+			states[i].gate_owner, rwsem_is_locked(&sem),
+			rwsem_is_contended(&sem));
 	}
 	return result("pi_helpers", pass);
 }
