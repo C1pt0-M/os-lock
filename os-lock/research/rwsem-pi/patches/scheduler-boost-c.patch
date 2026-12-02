@@ -1,0 +1,484 @@
+diff --git a/include/linux/rwsem.h b/include/linux/rwsem.h
+index 2f10053af502177d18a03ee2c0668c25c00e77cc..4bc3d4255d0ba10648cf9e6133d131c6d22d30f4 100644
+--- a/include/linux/rwsem.h
++++ b/include/linux/rwsem.h
+@@ -61,6 +61,10 @@ struct rw_semaphore {
+ 	struct {
+ 		atomic_t readers;
+ 		struct rt_mutex gate;
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++		struct task_struct __rcu *drainer;
++		bool fair_boost;
++#endif
+ 	} pi;
+ 	};
+ #endif
+@@ -146,6 +150,17 @@ extern void __init_rwsem_pi(struct rw_semaphore *sem, const char *name,
+ 	static struct lock_class_key __key; \
+ 	__init_rwsem_pi((sem), #sem, &__key); \
+ } while (0)
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++void __init_rwsem_pi_boost(struct rw_semaphore *sem, const char *name,
++			   struct lock_class_key *key);
++#define init_rwsem_pi_boost(sem) do { \
++	static struct lock_class_key __key; \
++	__init_rwsem_pi_boost((sem), #sem, &__key); \
++} while (0)
++
++void rwsem_boost_read_acquired(struct rw_semaphore *sem);
++void rwsem_boost_read_releasing(struct rw_semaphore *sem);
++#endif
+ #define DECLARE_RWSEM_PI(name) \
+ 	struct rw_semaphore name = { \
+ 		.pi = { .readers = ATOMIC_INIT(RWSEM_PI_READER_BIAS), \
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 1c5bd595f560c454b9cba5a5a125194305c5695e..d0eb57bd51d7af94be3dad7ba41bffcdb45301e8 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -693,6 +693,12 @@ struct task_struct {
+ 
+ 	const struct sched_class	*sched_class;
+ 	struct sched_entity		se;
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	struct rw_semaphore		*rwsem_boost_held[4];
++	struct list_head		rwsem_boost_node;
++	unsigned int			rwsem_boost_nr;
++	bool				rwsem_boost_active;
++#endif
+ 	struct sched_rt_entity		rt;
+ #ifdef CONFIG_CGROUP_SCHED
+ 	struct task_group		*sched_task_group;
+diff --git a/kernel/Kconfig.locks b/kernel/Kconfig.locks
+index f6a674db3fe3b58adb17a1e1e8e4bb82101e1e94..ab0b2f65a0e61b8fd4578e41a70152b55f352794 100644
+--- a/kernel/Kconfig.locks
++++ b/kernel/Kconfig.locks
+@@ -247,6 +247,16 @@ config RWSEM_PI
+ 	  must not use non-owner read operations. All other rwsems continue
+ 	  to use the native implementation.
+ 
++config RWSEM_PI_SCHED_BOOST
++	bool "Experimental fair-class boost for PI rwsem readers"
++	depends on RWSEM_PI && SMP
++	default n
++	help
++	  Allow PI rwsems initialized by init_rwsem_pi_boost() to give active
++	  fair-class readers a temporary weight boost during writer drain.
++	  These locks are for owner-only use in task context. The boost does
++	  not change task priorities or replace RT-Mutex PI.
++
+ config RWLOCK_PI
+ 	bool "Task-context opt-in PI reader/writer locks"
+ 	default n
+diff --git a/kernel/locking/rwbase_pi.c b/kernel/locking/rwbase_pi.c
+index 551951e1380e3cf5d0ec8bad3113bb114ecee1be..b539b778a377baf0c287d4da62aac5562f5a8628 100644
+--- a/kernel/locking/rwbase_pi.c
++++ b/kernel/locking/rwbase_pi.c
+@@ -77,7 +77,9 @@ static void rwbase_pi_reopen(atomic_t *readers, int delta)
+ 	atomic_add_return(delta, readers);
+ }
+ 
+-int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state)
++static __always_inline int
++__rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state,
++		       struct task_struct __rcu **drainer)
+ {
+ 	int ret;
+ 
+@@ -90,16 +92,22 @@ int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int s
+ 	for (;;) {
+ 		set_current_state(state);
+ 		if (rwbase_pi_finish_drain(readers)) {
++			if (drainer)
++				RCU_INIT_POINTER(*drainer, NULL);
+ 			__set_current_state(TASK_RUNNING);
+ 			raw_spin_unlock_irq(&gate->wait_lock);
+ 			return 0;
+ 		}
+ 		if (signal_pending_state(state, current))
+ 			break;
++		if (drainer)
++			rcu_assign_pointer(*drainer, current);
+ 		raw_spin_unlock_irq(&gate->wait_lock);
+ 		schedule();
+ 		raw_spin_lock_irq(&gate->wait_lock);
+ 	}
++	if (drainer)
++		RCU_INIT_POINTER(*drainer, NULL);
+ 	__set_current_state(TASK_RUNNING);
+ 	rwbase_pi_reopen(readers, RWBASE_PI_READER_BIAS);
+ 	raw_spin_unlock_irq(&gate->wait_lock);
+@@ -107,6 +115,19 @@ int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int s
+ 	return -EINTR;
+ }
+ 
++int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state)
++{
++	return __rwbase_pi_write_lock(readers, gate, state, NULL);
++}
++
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++int __sched rwbase_pi_write_lock_boost(atomic_t *readers, struct rt_mutex *gate,
++				      int state, struct task_struct __rcu **drainer)
++{
++	return __rwbase_pi_write_lock(readers, gate, state, drainer);
++}
++#endif
++
+ bool rwbase_pi_write_trylock(atomic_t *readers, struct rt_mutex *gate)
+ {
+ 	unsigned long flags;
+diff --git a/kernel/locking/rwbase_pi.h b/kernel/locking/rwbase_pi.h
+index 6892f0fa1d672cd7d33e422657ea3436f458c12d..252d8831111e0637a74103d8d4a396e0c0d5c4b5 100644
+--- a/kernel/locking/rwbase_pi.h
++++ b/kernel/locking/rwbase_pi.h
+@@ -9,6 +9,10 @@ bool rwbase_pi_read_trylock(atomic_t *readers, struct rt_mutex *gate);
+ int rwbase_pi_read_lock(atomic_t *readers, struct rt_mutex *gate, int state);
+ void rwbase_pi_read_unlock(atomic_t *readers, struct rt_mutex *gate);
+ int rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++int rwbase_pi_write_lock_boost(atomic_t *readers, struct rt_mutex *gate,
++			      int state, struct task_struct __rcu **drainer);
++#endif
+ bool rwbase_pi_write_trylock(atomic_t *readers, struct rt_mutex *gate);
+ void rwbase_pi_write_release(atomic_t *readers, struct rt_mutex *gate, bool downgrade);
+ #endif
+diff --git a/kernel/locking/rwsem.c b/kernel/locking/rwsem.c
+index 243a58ed8b06cd19d59e3ada00c3038313f443a9..a5cab57a332f970d578c980e8e65fd08dbfbbdfa 100644
+--- a/kernel/locking/rwsem.c
++++ b/kernel/locking/rwsem.c
+@@ -1357,9 +1357,23 @@ void __init_rwsem_pi(struct rw_semaphore *sem, const char *name,
+ 	atomic_set(&sem->pi.readers, RWSEM_PI_READER_BIAS);
+ 	__rt_mutex_init(&sem->pi.gate, name, key);
+ 	sem->pi.gate.owner = (struct task_struct *)RT_MUTEX_PI_TAG;
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	RCU_INIT_POINTER(sem->pi.drainer, NULL);
++	sem->pi.fair_boost = false;
++#endif
+ }
+ EXPORT_SYMBOL(__init_rwsem_pi);
+ 
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++void __init_rwsem_pi_boost(struct rw_semaphore *sem, const char *name,
++			   struct lock_class_key *key)
++{
++	__init_rwsem_pi(sem, name, key);
++	sem->pi.fair_boost = true;
++}
++EXPORT_SYMBOL_GPL(__init_rwsem_pi_boost);
++#endif
++
+ /* Based on rwbase_rt: gate owners can inherit, draining readers cannot. */
+ static inline void rwsem_pi_check_magic(struct rw_semaphore *sem)
+ {
+@@ -1370,25 +1384,48 @@ static inline void rwsem_pi_check_magic(struct rw_semaphore *sem)
+ 
+ static inline bool rwsem_pi_read_trylock(struct rw_semaphore *sem)
+ {
++	bool acquired;
++
+ 	rwsem_pi_check_magic(sem);
+-	return rwbase_pi_read_trylock(&sem->pi.readers, &sem->pi.gate);
++	acquired = rwbase_pi_read_trylock(&sem->pi.readers, &sem->pi.gate);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	if (acquired && sem->pi.fair_boost)
++		rwsem_boost_read_acquired(sem);
++#endif
++	return acquired;
+ }
+ 
+ static inline int rwsem_pi_read_lock(struct rw_semaphore *sem, int state)
+ {
++	int ret;
++
+ 	rwsem_pi_check_magic(sem);
+-	return rwbase_pi_read_lock(&sem->pi.readers, &sem->pi.gate, state);
++	ret = rwbase_pi_read_lock(&sem->pi.readers, &sem->pi.gate, state);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	if (!ret && sem->pi.fair_boost)
++		rwsem_boost_read_acquired(sem);
++#endif
++	return ret;
+ }
+ 
+ static inline void rwsem_pi_read_unlock(struct rw_semaphore *sem)
+ {
+ 	rwsem_pi_check_magic(sem);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	if (sem->pi.fair_boost)
++		rwsem_boost_read_releasing(sem);
++#endif
+ 	rwbase_pi_read_unlock(&sem->pi.readers, &sem->pi.gate);
+ }
+ 
+ static inline int rwsem_pi_write_lock(struct rw_semaphore *sem, int state)
+ {
+ 	rwsem_pi_check_magic(sem);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	if (sem->pi.fair_boost)
++		return rwbase_pi_write_lock_boost(&sem->pi.readers, &sem->pi.gate,
++					       state, &sem->pi.drainer);
++#endif
+ 	return rwbase_pi_write_lock(&sem->pi.readers, &sem->pi.gate, state);
+ }
+ 
+@@ -1405,6 +1442,10 @@ static inline void rwsem_pi_write_release(struct rw_semaphore *sem, bool downgra
+ 	DEBUG_LOCKS_WARN_ON(rt_mutex_owner(&sem->pi.gate) != current);
+ #endif
+ 	rwbase_pi_write_release(&sem->pi.readers, &sem->pi.gate, downgrade);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	if (downgrade && sem->pi.fair_boost)
++		rwsem_boost_read_acquired(sem);
++#endif
+ }
+ 
+ #endif /* CONFIG_RWSEM_PI */
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index bcb313b1e1fd342c71788e56e051caef5e049388..bbf791d4a257812d6ba7f02f880f75eea616a82f 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -3091,6 +3091,11 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
+ 	p->se.nr_migrations		= 0;
+ 	p->se.vruntime			= 0;
+ 	INIT_LIST_HEAD(&p->se.group_node);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	p->rwsem_boost_nr = 0;
++	p->rwsem_boost_active = false;
++	INIT_LIST_HEAD(&p->rwsem_boost_node);
++#endif
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+ 	p->se.cfs_rq			= NULL;
+@@ -4018,6 +4023,9 @@ void scheduler_tick(void)
+ 	thermal_pressure = arch_scale_thermal_pressure(cpu_of(rq));
+ 	update_thermal_load_avg(rq_clock_thermal(rq), rq, thermal_pressure);
+ 	curr->sched_class->task_tick(rq, curr, 0);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	rwsem_boost_tick(rq);
++#endif
+ 	calc_global_load_tick(rq);
+ 	psi_task_tick(rq);
+ 
+@@ -4517,6 +4525,9 @@ static void __sched notrace __schedule(bool preempt)
+ 	clear_preempt_need_resched();
+ 
+ 	if (likely(prev != next)) {
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++		rwsem_boost_switch_out(rq, prev);
++#endif
+ 		rq->nr_switches++;
+ 		/*
+ 		 * RCU users of rcu_dereference(rq->curr) may not see
+@@ -7184,6 +7195,9 @@ void __init sched_init(void)
+ 		rq->max_idle_balance_cost = sysctl_sched_migration_cost;
+ 
+ 		INIT_LIST_HEAD(&rq->cfs_tasks);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++		INIT_LIST_HEAD(&rq->rwsem_boost_holders);
++#endif
+ 
+ 		rq_attach_root(rq, &def_root_domain);
+ #ifdef CONFIG_NO_HZ_COMMON
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index a2842a6cece6345b42299630846566e16a733600..0c1a915fcd04066d62469c164ef1f6a25ef07ce3 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -20,6 +20,8 @@
+  *  Adaptive scheduling granularity, math enhancements by Peter Zijlstra
+  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
+  */
++#include <linux/rwsem.h>
++
+ #include "sched.h"
+ 
+ /*
+@@ -3136,6 +3138,145 @@ void reweight_task(struct task_struct *p, const struct load_weight *lw)
+ 	load->inv_weight = lw->inv_weight;
+ }
+ 
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++/*
++ * The list and weight are rq-locked. Only current writes its slots, with
++ * IRQs off. Sample them only on that CPU, or while the task is not running
++ * and cannot start (rq locked).
++ */
++static bool rwsem_boost_reweight(struct task_struct *p, bool sample)
++{
++	int prio = p->static_prio;
++	struct load_weight lw;
++	unsigned int i;
++
++	if (sample) {
++		rcu_read_lock();
++		for (i = 0; i < p->rwsem_boost_nr; i++) {
++			struct rw_semaphore *sem = p->rwsem_boost_held[i];
++			struct task_struct *writer = rcu_dereference(sem->pi.drainer);
++
++			/* The writer unpublishes before it can return and exit. */
++			if (writer)
++				prio = min(prio, max(MAX_RT_PRIO, READ_ONCE(writer->prio)));
++		}
++		rcu_read_unlock();
++	}
++	prio -= MAX_RT_PRIO;
++	lw.weight = scale_load(sched_prio_to_weight[prio]);
++	lw.inv_weight = sched_prio_to_wmult[prio];
++	if (p->se.load.weight == lw.weight)
++		return false;
++	reweight_task(p, &lw);
++	/* Publish withdrawal only after the base weight is restored. */
++	smp_store_release(&p->rwsem_boost_active, prio != p->static_prio - MAX_RT_PRIO);
++	return true;
++}
++
++static void rwsem_boost_enqueue(struct rq *rq, struct task_struct *p)
++{
++	/* Includes remote policy/PI changes to a task still running on rq. */
++	if (task_current(rq, p))
++		return;
++	if (!p->rwsem_boost_nr || task_has_idle_policy(p))
++		return;
++	list_add_tail(&p->rwsem_boost_node, &rq->rwsem_boost_holders);
++	rwsem_boost_reweight(p, true);
++}
++
++static void rwsem_boost_dequeue(struct task_struct *p)
++{
++	if (list_empty(&p->rwsem_boost_node))
++		return;
++	list_del_init(&p->rwsem_boost_node);
++	/* Restore while still a fair entity, including before PI class changes. */
++	rwsem_boost_reweight(p, false);
++}
++
++static void rwsem_boost_track_current(struct rq *rq, struct task_struct *p)
++{
++	if (p->sched_class != &fair_sched_class || !task_on_rq_queued(p) ||
++	    task_has_idle_policy(p))
++		return;
++	if (p->rwsem_boost_nr) {
++		if (list_empty(&p->rwsem_boost_node))
++			list_add_tail(&p->rwsem_boost_node, &rq->rwsem_boost_holders);
++	} else if (!list_empty(&p->rwsem_boost_node)) {
++		list_del_init(&p->rwsem_boost_node);
++	}
++}
++
++void rwsem_boost_switch_out(struct rq *rq, struct task_struct *p)
++{
++	rwsem_boost_track_current(rq, p);
++}
++
++void rwsem_boost_tick(struct rq *rq)
++{
++	struct list_head *head = &rq->rwsem_boost_holders;
++	struct task_struct *p, *first;
++	bool changed = false;
++	int budget = 8;
++
++	rwsem_boost_track_current(rq, rq->curr);
++	if (list_empty(head))
++		return;
++	first = list_first_entry(head, struct task_struct, rwsem_boost_node);
++	do {
++		p = list_first_entry(head, struct task_struct, rwsem_boost_node);
++		list_move_tail(&p->rwsem_boost_node, head);
++		changed |= rwsem_boost_reweight(p, true);
++	} while (--budget && head->next != &first->rwsem_boost_node);
++	if (changed && rq->curr->sched_class == &fair_sched_class)
++		resched_curr(rq);
++}
++
++void rwsem_boost_read_acquired(struct rw_semaphore *sem)
++{
++	struct task_struct *p = current;
++	unsigned long flags;
++
++	/* The experimental opt-in contract is process-context, owner-only. */
++	if (in_interrupt() || irqs_disabled() ||
++	    p->rwsem_boost_nr == ARRAY_SIZE(p->rwsem_boost_held))
++		return;
++	local_irq_save(flags);
++	p->rwsem_boost_held[p->rwsem_boost_nr++] = sem;
++	local_irq_restore(flags);
++}
++
++void rwsem_boost_read_releasing(struct rw_semaphore *sem)
++{
++	struct task_struct *p = current;
++	struct rq_flags rf;
++	struct rq *rq;
++	unsigned long flags;
++	unsigned int i = p->rwsem_boost_nr;
++
++	while (i && p->rwsem_boost_held[i - 1] != sem)
++		i--;
++	if (!i)
++		return;
++	local_irq_save(flags);
++	p->rwsem_boost_held[i - 1] = p->rwsem_boost_held[--p->rwsem_boost_nr];
++	/*
++	 * No local sampler can apply a boost between removal and this
++	 * check; remote scheduler changes can only withdraw one.
++	 */
++	if (smp_load_acquire(&p->rwsem_boost_active)) {
++		rq = task_rq_lock(p, &rf);
++		if (!list_empty(&p->rwsem_boost_node)) {
++			update_rq_clock(rq);
++			if (!p->rwsem_boost_nr)
++				list_del_init(&p->rwsem_boost_node);
++			rwsem_boost_reweight(p, true);
++		}
++		task_rq_unlock(rq, p, &rf);
++	}
++	local_irq_restore(flags);
++}
++#endif
++
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+ #ifdef CONFIG_SMP
+ /*
+@@ -5789,6 +5930,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 
+ 	assert_list_leaf_cfs_rq(rq);
+ 
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	rwsem_boost_enqueue(rq, p);
++#endif
+ 	hrtick_update(rq);
+ }
+ 
+@@ -5807,6 +5951,9 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	int idle_h_nr_running = task_has_idle_policy(p);
+ 	bool was_sched_idle = sched_idle_rq(rq);
+ 
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	rwsem_boost_dequeue(p);
++#endif
+ 	util_est_dequeue(&rq->cfs, p);
+ 
+ 	for_each_sched_entity(se) {
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 2a43d95dad38692ca5277de2f6e6b07c208f15af..3dca2b572393751021ec7f16721b42df9e93e514 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -992,6 +992,9 @@ struct rq {
+ 	int			online;
+ 
+ 	struct list_head cfs_tasks;
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	struct list_head rwsem_boost_holders;
++#endif
+ 
+ 	struct sched_avg	avg_rt;
+ 	struct sched_avg	avg_dl;
+@@ -1939,6 +1942,10 @@ extern void init_sched_rt_class(void);
+ extern void init_sched_fair_class(void);
+ 
+ extern void reweight_task(struct task_struct *p, const struct load_weight *lw);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++void rwsem_boost_tick(struct rq *rq);
++void rwsem_boost_switch_out(struct rq *rq, struct task_struct *p);
++#endif
+ 
+ extern void resched_curr(struct rq *rq);
+ extern void resched_cpu(int cpu);
