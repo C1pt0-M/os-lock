@@ -992,6 +992,9 @@ struct rq {
 	int			online;
 
 	struct list_head cfs_tasks;
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	struct list_head rwsem_boost_holders;
+#endif
 
 	struct sched_avg	avg_rt;
 	struct sched_avg	avg_dl;
@@ -1939,6 +1942,10 @@ extern void init_sched_rt_class(void);
 extern void init_sched_fair_class(void);
 
 extern void reweight_task(struct task_struct *p, const struct load_weight *lw);
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+void rwsem_boost_tick(struct rq *rq);
+void rwsem_boost_switch_out(struct rq *rq, struct task_struct *p);
+#endif
 
 extern void resched_curr(struct rq *rq);
 extern void resched_cpu(int cpu);

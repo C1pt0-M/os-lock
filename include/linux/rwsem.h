@@ -61,6 +61,10 @@ struct rw_semaphore {
 	struct {
 		atomic_t readers;
 		struct rt_mutex gate;
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+		struct task_struct __rcu *drainer;
+		bool fair_boost;
+#endif
 	} pi;
 	};
 #endif
@@ -146,6 +150,17 @@ extern void __init_rwsem_pi(struct rw_semaphore *sem, const char *name,
 	static struct lock_class_key __key; \
 	__init_rwsem_pi((sem), #sem, &__key); \
 } while (0)
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+void __init_rwsem_pi_boost(struct rw_semaphore *sem, const char *name,
+			   struct lock_class_key *key);
+#define init_rwsem_pi_boost(sem) do { \
+	static struct lock_class_key __key; \
+	__init_rwsem_pi_boost((sem), #sem, &__key); \
+} while (0)
+
+void rwsem_boost_read_acquired(struct rw_semaphore *sem);
+void rwsem_boost_read_releasing(struct rw_semaphore *sem);
+#endif
 #define DECLARE_RWSEM_PI(name) \
 	struct rw_semaphore name = { \
 		.pi = { .readers = ATOMIC_INIT(RWSEM_PI_READER_BIAS), \

@@ -247,6 +247,16 @@ config RWSEM_PI
 	  must not use non-owner read operations. All other rwsems continue
 	  to use the native implementation.
 
+config RWSEM_PI_SCHED_BOOST
+	bool "Experimental fair-class boost for PI rwsem readers"
+	depends on RWSEM_PI && SMP
+	default n
+	help
+	  Allow PI rwsems initialized by init_rwsem_pi_boost() to give active
+	  fair-class readers a temporary weight boost during writer drain.
+	  These locks are for owner-only use in task context. The boost does
+	  not change task priorities or replace RT-Mutex PI.
+
 config RWLOCK_PI
 	bool "Task-context opt-in PI reader/writer locks"
 	default n

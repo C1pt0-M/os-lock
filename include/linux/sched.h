@@ -693,6 +693,12 @@ struct task_struct {
 
 	const struct sched_class	*sched_class;
 	struct sched_entity		se;
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	struct rw_semaphore		*rwsem_boost_held[4];
+	struct list_head		rwsem_boost_node;
+	unsigned int			rwsem_boost_nr;
+	bool				rwsem_boost_active;
+#endif
 	struct sched_rt_entity		rt;
 #ifdef CONFIG_CGROUP_SCHED
 	struct task_group		*sched_task_group;

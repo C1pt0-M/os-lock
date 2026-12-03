@@ -3091,6 +3091,11 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
 	p->se.nr_migrations		= 0;
 	p->se.vruntime			= 0;
 	INIT_LIST_HEAD(&p->se.group_node);
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	p->rwsem_boost_nr = 0;
+	p->rwsem_boost_active = false;
+	INIT_LIST_HEAD(&p->rwsem_boost_node);
+#endif
 
 #ifdef CONFIG_FAIR_GROUP_SCHED
 	p->se.cfs_rq			= NULL;
@@ -4018,6 +4023,9 @@ void scheduler_tick(void)
 	thermal_pressure = arch_scale_thermal_pressure(cpu_of(rq));
 	update_thermal_load_avg(rq_clock_thermal(rq), rq, thermal_pressure);
 	curr->sched_class->task_tick(rq, curr, 0);
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	rwsem_boost_tick(rq);
+#endif
 	calc_global_load_tick(rq);
 	psi_task_tick(rq);
 
@@ -4517,6 +4525,9 @@ static void __sched notrace __schedule(bool preempt)
 	clear_preempt_need_resched();
 
 	if (likely(prev != next)) {
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+		rwsem_boost_switch_out(rq, prev);
+#endif
 		rq->nr_switches++;
 		/*
 		 * RCU users of rcu_dereference(rq->curr) may not see
@@ -7184,6 +7195,9 @@ void __init sched_init(void)
 		rq->max_idle_balance_cost = sysctl_sched_migration_cost;
 
 		INIT_LIST_HEAD(&rq->cfs_tasks);
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+		INIT_LIST_HEAD(&rq->rwsem_boost_holders);
+#endif
 
 		rq_attach_root(rq, &def_root_domain);
 #ifdef CONFIG_NO_HZ_COMMON

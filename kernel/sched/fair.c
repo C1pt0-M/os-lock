@@ -20,6 +20,8 @@
  *  Adaptive scheduling granularity, math enhancements by Peter Zijlstra
  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
  */
+#include <linux/rwsem.h>
+
 #include "sched.h"
 
 /*
@@ -3136,6 +3138,145 @@ void reweight_task(struct task_struct *p, const struct load_weight *lw)
 	load->inv_weight = lw->inv_weight;
 }
 
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+/*
+ * The list and weight are rq-locked. Only current writes its slots, with
+ * IRQs off. Sample them only on that CPU, or while the task is not running
+ * and cannot start (rq locked).
+ */
+static bool rwsem_boost_reweight(struct task_struct *p, bool sample)
+{
+	int prio = p->static_prio;
+	struct load_weight lw;
+	unsigned int i;
+
+	if (sample) {
+		rcu_read_lock();
+		for (i = 0; i < p->rwsem_boost_nr; i++) {
+			struct rw_semaphore *sem = p->rwsem_boost_held[i];
+			struct task_struct *writer = rcu_dereference(sem->pi.drainer);
+
+			/* The writer unpublishes before it can return and exit. */
+			if (writer)
+				prio = min(prio, max(MAX_RT_PRIO, READ_ONCE(writer->prio)));
+		}
+		rcu_read_unlock();
+	}
+	prio -= MAX_RT_PRIO;
+	lw.weight = scale_load(sched_prio_to_weight[prio]);
+	lw.inv_weight = sched_prio_to_wmult[prio];
+	if (p->se.load.weight == lw.weight)
+		return false;
+	reweight_task(p, &lw);
+	/* Publish withdrawal only after the base weight is restored. */
+	smp_store_release(&p->rwsem_boost_active, prio != p->static_prio - MAX_RT_PRIO);
+	return true;
+}
+
+static void rwsem_boost_enqueue(struct rq *rq, struct task_struct *p)
+{
+	/* Includes remote policy/PI changes to a task still running on rq. */
+	if (task_current(rq, p))
+		return;
+	if (!p->rwsem_boost_nr || task_has_idle_policy(p))
+		return;
+	list_add_tail(&p->rwsem_boost_node, &rq->rwsem_boost_holders);
+	rwsem_boost_reweight(p, true);
+}
+
+static void rwsem_boost_dequeue(struct task_struct *p)
+{
+	if (list_empty(&p->rwsem_boost_node))
+		return;
+	list_del_init(&p->rwsem_boost_node);
+	/* Restore while still a fair entity, including before PI class changes. */
+	rwsem_boost_reweight(p, false);
+}
+
+static void rwsem_boost_track_current(struct rq *rq, struct task_struct *p)
+{
+	if (p->sched_class != &fair_sched_class || !task_on_rq_queued(p) ||
+	    task_has_idle_policy(p))
+		return;
+	if (p->rwsem_boost_nr) {
+		if (list_empty(&p->rwsem_boost_node))
+			list_add_tail(&p->rwsem_boost_node, &rq->rwsem_boost_holders);
+	} else if (!list_empty(&p->rwsem_boost_node)) {
+		list_del_init(&p->rwsem_boost_node);
+	}
+}
+
+void rwsem_boost_switch_out(struct rq *rq, struct task_struct *p)
+{
+	rwsem_boost_track_current(rq, p);
+}
+
+void rwsem_boost_tick(struct rq *rq)
+{
+	struct list_head *head = &rq->rwsem_boost_holders;
+	struct task_struct *p, *first;
+	bool changed = false;
+	int budget = 8;
+
+	rwsem_boost_track_current(rq, rq->curr);
+	if (list_empty(head))
+		return;
+	first = list_first_entry(head, struct task_struct, rwsem_boost_node);
+	do {
+		p = list_first_entry(head, struct task_struct, rwsem_boost_node);
+		list_move_tail(&p->rwsem_boost_node, head);
+		changed |= rwsem_boost_reweight(p, true);
+	} while (--budget && head->next != &first->rwsem_boost_node);
+	if (changed && rq->curr->sched_class == &fair_sched_class)
+		resched_curr(rq);
+}
+
+void rwsem_boost_read_acquired(struct rw_semaphore *sem)
+{
+	struct task_struct *p = current;
+	unsigned long flags;
+
+	/* The experimental opt-in contract is process-context, owner-only. */
+	if (in_interrupt() || irqs_disabled() ||
+	    p->rwsem_boost_nr == ARRAY_SIZE(p->rwsem_boost_held))
+		return;
+	local_irq_save(flags);
+	p->rwsem_boost_held[p->rwsem_boost_nr++] = sem;
+	local_irq_restore(flags);
+}
+
+void rwsem_boost_read_releasing(struct rw_semaphore *sem)
+{
+	struct task_struct *p = current;
+	struct rq_flags rf;
+	struct rq *rq;
+	unsigned long flags;
+	unsigned int i = p->rwsem_boost_nr;
+
+	while (i && p->rwsem_boost_held[i - 1] != sem)
+		i--;
+	if (!i)
+		return;
+	local_irq_save(flags);
+	p->rwsem_boost_held[i - 1] = p->rwsem_boost_held[--p->rwsem_boost_nr];
+	/*
+	 * No local sampler can apply a boost between removal and this
+	 * check; remote scheduler changes can only withdraw one.
+	 */
+	if (smp_load_acquire(&p->rwsem_boost_active)) {
+		rq = task_rq_lock(p, &rf);
+		if (!list_empty(&p->rwsem_boost_node)) {
+			update_rq_clock(rq);
+			if (!p->rwsem_boost_nr)
+				list_del_init(&p->rwsem_boost_node);
+			rwsem_boost_reweight(p, true);
+		}
+		task_rq_unlock(rq, p, &rf);
+	}
+	local_irq_restore(flags);
+}
+#endif
+
 #ifdef CONFIG_FAIR_GROUP_SCHED
 #ifdef CONFIG_SMP
 /*
@@ -5789,6 +5930,9 @@ enqueue_throttle:
 
 	assert_list_leaf_cfs_rq(rq);
 
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	rwsem_boost_enqueue(rq, p);
+#endif
 	hrtick_update(rq);
 }
 
@@ -5807,6 +5951,9 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
 	int idle_h_nr_running = task_has_idle_policy(p);
 	bool was_sched_idle = sched_idle_rq(rq);
 
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	rwsem_boost_dequeue(p);
+#endif
 	util_est_dequeue(&rq->cfs, p);
 
 	for_each_sched_entity(se) {
