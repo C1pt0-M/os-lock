@@ -21,7 +21,7 @@ Mutex 直连 RT-Mutex；rwsem 和 rwlock 共享读者计数、写者 gate、DRAI
 | Stage 3：rwlock | `include/linux/rwlock_pi.h`、`include/linux/rtmutex.h`、`kernel/Kconfig.locks`、`kernel/locking/Makefile`、`kernel/locking/rwbase_pi.c`、`kernel/locking/rwbase_pi.h`、`kernel/locking/rwlock_pi.c`、`kernel/locking/rwsem.c`、`kernel/locking/rtmutex.c`、`kernel/locking/rtmutex_common.h`、`os-lock/Makefile`、`os-lock/rwlock_pi_test.c`、`os-lock/rwlock-pi-tests.md` |
 
 - **Mutex（32 B）**：`mutex_init_pi()` / `DEFINE_MUTEX_PI()` 显式选择 PI。原生状态与 RT-Mutex 后端共用 union，用 owner 字低位标记区分，不在每把锁后追加后端对象。显式 PI 锁能向单一持有者捐赠，并沿阻塞链传播。
-- **rwsem（40 B）**：`init_rwsem_pi()` / `DECLARE_RWSEM_PI()` 启用后，原生字段与 PI gate/读计数状态共用 union；并发读者不串行化。`WAIT_GATE` 可向持 gate 的写者捐赠；`DRAIN` 等的是活跃匿名读者，不承诺向每个读者捐赠。
+- **rwsem（40 B）**：`init_rwsem_pi()` / `DECLARE_RWSEM_PI()` 启用后，原生字段与 PI gate/读计数状态共用 union；并发读者不串行化。`WAIT_GATE` 可向持 gate 的写者捐赠；`DRAIN` 等的是活跃匿名读者，不承诺向每个读者捐赠。额外提供默认关闭的二级可选开关 `CONFIG_RWSEM_PI_SCHED_BOOST`（Boost C，详见 [rwsem-pi 设计与结果](os-lock/research/rwsem-pi/README.md)）：关闭时保持 `rw_semaphore` 40 B 零膨胀；开启后可通过 `init_rwsem_pi_boost()` 按对象启用延迟登记的 CFS 权重辅助（普通 x86-64 下 56 B），缓解被抢占 fair 读者导致的 DRAIN 长尾。
 - **rwlock（原生 8 B，独立 PI 型 40 B）**：不全局扩大 `rwlock_t`，原生自旋锁和 `filp` 256 B 槽保持不变。新调用点用 `rwlock_init_pi()` / `DEFINE_RWLOCK_PI()` 与 `pi_read_*()` / `pi_write_*()`，仅用于可睡眠任务上下文。没有 PI 的 BH/IRQ 变体，类型与编译负例阻止把 PI 对象交给原生 BH/IRQ API；运行期上下文约束仍须遵守。关闭开关时类型别名到原生锁，调用点仍需遵循两种配置的共同安全子集。详见 [rwlock 契约与测试](os-lock/rwlock-pi-tests.md)。
 
 上述大小限于普通 x86-64 验收配置，不外推到 Lockdep 等调试配置。
@@ -88,7 +88,25 @@ fi
 # 可加 --out /tmp/lock-demo-output（目录须不存在）；默认用独立临时目录
 ```
 
-新打包的客体逐个运行 Mutex/rwsem/rwlock 功能、原生/PI 反转对照及六种三锁排列（4 vCPU 下 12 条链）。成功时输出 `DEMO_PASS,...`、12 条 `RLP_CHAIN,...,PASS`、`GUEST_EXIT=0` 及 `PI DEMO PASS (three locks; 12/12 chains)`。`serial.log` 与镜像哈希留在脚本打印的输出目录。
+新打包的客体逐个运行 Mutex/rwsem/rwlock 功能、原生/PI 反转对照及六种三锁排列（4 vCPU 下 12 条链）；若开启了 `CONFIG_RWSEM_PI_SCHED_BOOST=y`，脚本还会自动编译 `/rwsem-test-dl` 并追加运行 7 组 Boost C 回归与 DRAIN 对照。成功时输出 `DEMO_PASS,...`、12 条 `RLP_CHAIN,...,PASS`、`GUEST_EXIT=0` 及 `PI DEMO PASS`。`serial.log` 与镜像哈希留在脚本打印的输出目录。
+
+### ARM64 交叉编译与 QEMU 弱序架构验证
+
+依赖 `gcc-aarch64-linux-gnu` 与 `qemu-system-arm`（提供 `qemu-system-aarch64`），无需额外 ARM64 rootfs（脚本自动静态交叉编译极简 C `/init`）：
+
+```bash
+build_arm64=$HOME/os-lock/build-arm64-111-boost
+mkdir -p "$build_arm64"
+make O="$build_arm64" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION= defconfig
+scripts/config --file "$build_arm64/.config" --set-str LOCALVERSION -arm64-111-boost \
+  -d LOCALVERSION_AUTO -e PREEMPT -e RT_MUTEXES -e FUTEX -e FUTEX_PI \
+  -e MODULES -e MODULE_UNLOAD -e MUTEX_PI -e RWSEM_PI -e RWSEM_PI_SCHED_BOOST -e RWLOCK_PI
+make O="$build_arm64" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION= olddefconfig
+make O="$build_arm64" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION= -j16 Image modules_prepare
+./os-lock/run-pi-demo-arm64.sh "$build_arm64"
+```
+
+在 4 核 Cortex-A53 多线程 TCG（`-accel tcg,thread=multi`）下运行完整三锁功能、反转对照、12/12 跨锁 PI 链及 7 组 Boost C 回归，结束打印 `ARM64 PI DEMO PASS (three locks + Boost C; 12/12 chains)`。反汇编验证 `rwbase_pi_write_release` 在 ARM64 上生成 LSE `ldaddal` 与 LL/SC `stlxr + dmb ish` 全序屏障。
 
 已有交付归档时可跳过编译：
 

@@ -70,10 +70,17 @@ fi
 printf 'Output: %s\n' "$out"
 
 if [[ -v build ]]; then
+    boost=false
+    if grep -qx "CONFIG_RWSEM_PI_SCHED_BOOST=y" "$build/.config"; then
+        boost=true
+    fi
     mkdir -- "$out/modules"
     cp -- "$repo"/os-lock/{Makefile,mutex_pi_test.c,rwsem_pi_test.c,rwlock_pi_test.c} "$out/modules/"
     if ! make -C "$build" M="$out/modules" LOCALVERSION= KCFLAGS=-Werror modules >"$out/build.log" 2>&1; then
         tail -n 30 "$out/build.log" >&2; fail 'Module build failed.'
+    fi
+    if $boost; then
+        gcc -Wall -Wextra -Werror -O2 -static "$repo/os-lock/rwsem_test_dl.c" -o "$out/rwsem-test-dl"
     fi
     cat >"$out/init" <<'INIT'
 #!/bin/busybox sh
@@ -99,6 +106,15 @@ for pi in 0 1; do
 done
 run rwlock rwlock_pi_test suite=0 kind=1
 run three-lock-chain rwlock_pi_test suite=1 kind=1
+if [ -x /rwsem-test-dl ]; then
+    run boost-functional rwsem_pi_test suite=6
+    run boost-deadline rwsem_pi_test suite=12
+    run boost-slots rwsem_pi_test suite=13
+    run boost-dense16 rwsem_pi_test suite=11 readers=16 pi_mode=1 boost_mode=1
+    run boost-migrate rwsem_pi_test suite=8 rounds=3 pi_mode=1 boost_mode=1
+    run boost-drain-a rwsem_pi_test suite=7 readers=2 rounds=3 pi_mode=1 boost_mode=0
+    run boost-drain-c rwsem_pi_test suite=7 readers=2 rounds=3 pi_mode=1 boost_mode=1
+fi
 echo PI_DEMO_DONE
 INIT
     cat >"$out/initramfs.list" <<EOF
@@ -114,6 +130,9 @@ EOF
     for module in mutex_pi_test rwsem_pi_test rwlock_pi_test; do
         printf 'file /%s.ko %s/modules/%s.ko 0644 0 0\n' "$module" "$out" "$module" >>"$out/initramfs.list"
     done
+    if $boost; then
+        printf 'file /rwsem-test-dl %s/rwsem-test-dl 0755 0 0\n' "$out" >>"$out/initramfs.list"
+    fi
     initrd="$out/initramfs.cpio.gz"
     "$build/usr/gen_init_cpio" "$out/initramfs.list" | gzip -n >"$initrd"
     printf 'Prepared: %s\n' "$initrd"
@@ -137,8 +156,8 @@ sed '/^DMESG_ARCHIVE_BEGIN$/,$d' "$log" >"$out/check.log"
 check="$out/check.log"
 need() { grep -Eq -- "$1" "$check" || fail "Missing marker ($1): $log"; }
 need '^GUEST_EXIT=0$'
-need '^CPUS=0-3$'
-need '^CLOCK=kvm-clock$'
+need '^CPUS=0-3(\[|$)'
+need '^CLOCK=kvm-clock(\[|$)'
 grep -q 'reboot: Power down' "$log" || fail "No clean shutdown: $log"
 if grep -qx PI_DEMO_DONE "$check"; then
     for name in mutex rwsem rwsem-inversion-{0,1} rwlock-inversion-{0,1} rwlock three-lock-chain; do
@@ -153,7 +172,14 @@ if grep -qx PI_DEMO_DONE "$check"; then
             [[ $(grep -Ec "RLP_CHAIN,$permutation,$placement,.*PASS\$" "$check") == 1 ]] || fail "Missing or repeated chain: $permutation/$placement"
         done
     done
-    printf 'PI DEMO PASS (three locks; 12/12 chains)\n'
+    if [[ ${boost:-false} == true ]]; then
+        for name in boost-functional boost-deadline boost-slots boost-dense16 boost-migrate boost-drain-a boost-drain-c; do
+            need "^DEMO_PASS,$name\$"
+        done
+        printf 'PI DEMO PASS (three locks + Boost C; 12/12 chains)\n'
+    else
+        printf 'PI DEMO PASS (three locks; 12/12 chains)\n'
+    fi
 elif [[ ! -v build ]]; then
     need 'Linux version 5\.10\.274-final-111[[:space:]]'
     need '^ALL_COMPARISONS_DONE$'
