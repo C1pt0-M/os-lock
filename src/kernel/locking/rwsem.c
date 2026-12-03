@@ -1357,8 +1357,22 @@ void __init_rwsem_pi(struct rw_semaphore *sem, const char *name,
 	atomic_set(&sem->pi.readers, RWSEM_PI_READER_BIAS);
 	__rt_mutex_init(&sem->pi.gate, name, key);
 	sem->pi.gate.owner = (struct task_struct *)RT_MUTEX_PI_TAG;
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	RCU_INIT_POINTER(sem->pi.drainer, NULL);
+	sem->pi.fair_boost = false;
+#endif
 }
 EXPORT_SYMBOL(__init_rwsem_pi);
+
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+void __init_rwsem_pi_boost(struct rw_semaphore *sem, const char *name,
+			   struct lock_class_key *key)
+{
+	__init_rwsem_pi(sem, name, key);
+	sem->pi.fair_boost = true;
+}
+EXPORT_SYMBOL_GPL(__init_rwsem_pi_boost);
+#endif
 
 /* Based on rwbase_rt: gate owners can inherit, draining readers cannot. */
 static inline void rwsem_pi_check_magic(struct rw_semaphore *sem)
@@ -1370,25 +1384,48 @@ static inline void rwsem_pi_check_magic(struct rw_semaphore *sem)
 
 static inline bool rwsem_pi_read_trylock(struct rw_semaphore *sem)
 {
+	bool acquired;
+
 	rwsem_pi_check_magic(sem);
-	return rwbase_pi_read_trylock(&sem->pi.readers, &sem->pi.gate);
+	acquired = rwbase_pi_read_trylock(&sem->pi.readers, &sem->pi.gate);
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	if (acquired && sem->pi.fair_boost)
+		rwsem_boost_read_acquired(sem);
+#endif
+	return acquired;
 }
 
 static inline int rwsem_pi_read_lock(struct rw_semaphore *sem, int state)
 {
+	int ret;
+
 	rwsem_pi_check_magic(sem);
-	return rwbase_pi_read_lock(&sem->pi.readers, &sem->pi.gate, state);
+	ret = rwbase_pi_read_lock(&sem->pi.readers, &sem->pi.gate, state);
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	if (!ret && sem->pi.fair_boost)
+		rwsem_boost_read_acquired(sem);
+#endif
+	return ret;
 }
 
 static inline void rwsem_pi_read_unlock(struct rw_semaphore *sem)
 {
 	rwsem_pi_check_magic(sem);
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	if (sem->pi.fair_boost)
+		rwsem_boost_read_releasing(sem);
+#endif
 	rwbase_pi_read_unlock(&sem->pi.readers, &sem->pi.gate);
 }
 
 static inline int rwsem_pi_write_lock(struct rw_semaphore *sem, int state)
 {
 	rwsem_pi_check_magic(sem);
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	if (sem->pi.fair_boost)
+		return rwbase_pi_write_lock_boost(&sem->pi.readers, &sem->pi.gate,
+					       state, &sem->pi.drainer);
+#endif
 	return rwbase_pi_write_lock(&sem->pi.readers, &sem->pi.gate, state);
 }
 
@@ -1405,6 +1442,10 @@ static inline void rwsem_pi_write_release(struct rw_semaphore *sem, bool downgra
 	DEBUG_LOCKS_WARN_ON(rt_mutex_owner(&sem->pi.gate) != current);
 #endif
 	rwbase_pi_write_release(&sem->pi.readers, &sem->pi.gate, downgrade);
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	if (downgrade && sem->pi.fair_boost)
+		rwsem_boost_read_acquired(sem);
+#endif
 }
 
 #endif /* CONFIG_RWSEM_PI */

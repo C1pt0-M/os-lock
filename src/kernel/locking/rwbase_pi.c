@@ -77,7 +77,9 @@ static void rwbase_pi_reopen(atomic_t *readers, int delta)
 	atomic_add_return(delta, readers);
 }
 
-int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state)
+static __always_inline int
+__rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state,
+		       struct task_struct __rcu **drainer)
 {
 	int ret;
 
@@ -90,22 +92,41 @@ int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int s
 	for (;;) {
 		set_current_state(state);
 		if (rwbase_pi_finish_drain(readers)) {
+			if (drainer)
+				RCU_INIT_POINTER(*drainer, NULL);
 			__set_current_state(TASK_RUNNING);
 			raw_spin_unlock_irq(&gate->wait_lock);
 			return 0;
 		}
 		if (signal_pending_state(state, current))
 			break;
+		if (drainer)
+			rcu_assign_pointer(*drainer, current);
 		raw_spin_unlock_irq(&gate->wait_lock);
 		schedule();
 		raw_spin_lock_irq(&gate->wait_lock);
 	}
+	if (drainer)
+		RCU_INIT_POINTER(*drainer, NULL);
 	__set_current_state(TASK_RUNNING);
 	rwbase_pi_reopen(readers, RWBASE_PI_READER_BIAS);
 	raw_spin_unlock_irq(&gate->wait_lock);
 	rt_mutex_unlock_nolockdep(gate);
 	return -EINTR;
 }
+
+int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state)
+{
+	return __rwbase_pi_write_lock(readers, gate, state, NULL);
+}
+
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+int __sched rwbase_pi_write_lock_boost(atomic_t *readers, struct rt_mutex *gate,
+				      int state, struct task_struct __rcu **drainer)
+{
+	return __rwbase_pi_write_lock(readers, gate, state, drainer);
+}
+#endif
 
 bool rwbase_pi_write_trylock(atomic_t *readers, struct rt_mutex *gate)
 {
