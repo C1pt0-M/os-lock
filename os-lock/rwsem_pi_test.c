@@ -7,12 +7,15 @@
 #include <linux/fs.h>
 #include <linux/kthread.h>
 #include <linux/ktime.h>
+#include <linux/log2.h>
+#include <linux/slab.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/rwsem.h>
 #include <linux/sched/cputime.h>
 #include <linux/sched/signal.h>
 #include <linux/sched/task.h>
+#include <linux/umh.h>
 
 #define WAIT_TIME (2 * HZ)
 
@@ -27,6 +30,12 @@ struct peer {
 	bool write, fifo, probe, release_non_owner, medium;
 	int state, ret, read_try, write_try, cpu, prio, tid;
 	u64 request_ns, acquire_ns, release_ns;
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	struct rw_semaphore *nested;
+	unsigned long base_weight, final_weight;
+	u64 work_ns, service_ns;
+	int nice;
+#endif
 };
 
 static void busy_ns(u64 duration)
@@ -682,14 +691,37 @@ static int check_mixed_chain(int cpu, bool rwsem_at_root)
 #endif /* CONFIG_RWSEM_PI */
 
 static int suite;
-static int readers = -1;
-static bool pi_mode;
+static int readers = -1, writers = -1;
+static bool pi_mode, boost_mode;
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+static int rounds = 5;
+static bool dense_rq, mixed_hold;
+module_param(dense_rq, bool, 0444);
+module_param(mixed_hold, bool, 0444);
+module_param(rounds, int, 0444);
+#endif
 module_param(suite, int, 0444);
 module_param(readers, int, 0444);
 module_param(pi_mode, bool, 0444);
+module_param(writers, int, 0444);
+module_param(boost_mode, bool, 0444);
 MODULE_PARM_DESC(suite, "0=functional, 1=pressure, 2=throughput, 3=interference, 4=mixed chain, 5=uncontended");
 MODULE_PARM_DESC(pi_mode, "Use init_rwsem_pi in performance suites");
 MODULE_PARM_DESC(readers, "Suite 2 reader count (-1 runs the full sequence)");
+
+static void init_comparison_sem(struct rw_semaphore *sem)
+{
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	if (boost_mode) {
+		init_rwsem_pi_boost(sem);
+		return;
+	}
+#endif
+	if (pi_mode)
+		init_rwsem_pi(sem);
+	else
+		init_rwsem(sem);
+}
 
 #define LOAD_WORKERS 8
 #define LOAD_OPS 25000
@@ -706,7 +738,8 @@ struct comparison_worker {
 	struct completion done;
 	bool write;
 	int cpu, peak, bad;
-	u64 ops, max_wait, finish_ns, cpu_ns;
+	u64 ops, max_wait, finish_ns, cpu_ns, wait_ns, hold_ns;
+	u32 wait_hist[32];
 };
 
 static int comparison_worker(void *arg)
@@ -741,6 +774,15 @@ static int comparison_worker(void *arg)
 			usleep_range(100, 200);
 		else
 			busy_ns(2500);
+		if (writers >= 0) {
+			u64 wait = acquired - requested;
+
+			p->wait_ns += wait;
+			if (p->write)
+				p->wait_hist[min(31, ilog2(wait | 1))]++;
+			else
+				p->hold_ns += ktime_get_ns() - acquired;
+		}
 		if (p->write) {
 			if (pressure)
 				atomic_dec(&s->writers);
@@ -764,16 +806,17 @@ static int comparison_worker(void *arg)
 static int comparison_load(int nr_readers)
 {
 	struct comparison_load s = { };
-	struct comparison_worker workers[LOAD_WORKERS] = { };
+	struct comparison_worker *workers;
 	int i, n, cpu = cpumask_first(cpu_online_mask), peak = 0, errors = 0;
+	int count = writers < 0 ? LOAD_WORKERS : nr_readers + writers;
 	u64 end = 0;
 
+	workers = kcalloc(count, sizeof(*workers), GFP_KERNEL);
+	if (!workers)
+		return -ENOMEM;
 	init_completion(&s.start);
-	if (pi_mode)
-		init_rwsem_pi(&s.sem);
-	else
-		init_rwsem(&s.sem);
-	for (i = 0; i < LOAD_WORKERS; i++) {
+	init_comparison_sem(&s.sem);
+	for (i = 0; i < count; i++) {
 		struct comparison_worker *p = &workers[i];
 
 		p->load = &s;
@@ -796,7 +839,7 @@ static int comparison_load(int nr_readers)
 	for (i = 0; i < n; i++) {
 		struct comparison_worker *p = &workers[i];
 
-		if (n == LOAD_WORKERS)
+		if (n == count)
 			wait_for_completion(&p->done);
 		kthread_stop(p->task);
 		put_task_struct(p->task);
@@ -805,8 +848,21 @@ static int comparison_load(int nr_readers)
 		errors += p->bad + !p->ops;
 		pr_info("RWC_WORK,%d,%d,%d,%d,%d,%llu,%llu,%llu,%d\n", pi_mode, nr_readers,
 			i, p->cpu, p->write, p->ops, p->max_wait, p->cpu_ns, p->bad);
+		if (writers >= 0) {
+			int b;
+
+			pr_info("RWT_BOOST_LOAD_WORK,%d,%d,%d,%d,%d,%llu,%llu,%llu\n",
+				boost_mode, nr_readers, writers, i, p->write,
+				p->ops, p->wait_ns, p->hold_ns);
+			if (p->write)
+				for (b = 0; b < ARRAY_SIZE(p->wait_hist); b++)
+					if (p->wait_hist[b])
+						pr_info("RWT_BOOST_HIST,%d,%d,%d,%d,%u\n",
+							boost_mode, nr_readers, writers, b, p->wait_hist[b]);
+		}
 	}
-	if (n != LOAD_WORKERS)
+	kfree(workers);
+	if (n != count)
 		return -ENOMEM;
 	errors += atomic_read(&s.readers) != 0 || atomic_read(&s.writers) != 0;
 	errors += suite == 1 && num_online_cpus() > 1 &&
@@ -825,10 +881,7 @@ static int comparison_interference(int cpu, bool write, bool interfere, int roun
 	u64 medium_ready, release;
 	bool pass = true;
 
-	if (pi_mode)
-		init_rwsem_pi(&sem);
-	else
-		init_rwsem(&sem);
+	init_comparison_sem(&sem);
 	h.sem = &sem;
 	gate = rwsem_uses_pi(&sem) && write;
 	drain = rwsem_uses_pi(&sem) && !write;
@@ -941,10 +994,7 @@ static int uncontended(void)
 	unsigned long flags;
 	u64 elapsed;
 
-	if (pi_mode)
-		init_rwsem_pi(&sem);
-	else
-		init_rwsem(&sem);
+	init_comparison_sem(&sem);
 	for (round = 0; round <= 31; round++) {
 		for (write = 0; write < 2; write++) {
 			/* Do not disable preemption: down_*() is a sleeping API. */
@@ -1037,6 +1087,444 @@ static int check_interruptible_reader_during_drain(int cpu)
 }
 #endif
 
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+static int boost_reader(void *arg)
+{
+	struct peer *p = arg;
+
+	set_user_nice(current, 19);
+	p->base_weight = READ_ONCE(current->se.load.weight);
+	if (p->mixed_mutex)
+		mutex_lock(p->mixed_mutex);
+	down_read(p->sem);
+	if (p->nested)
+		down_read(p->nested);
+	complete(&p->started);
+	while (!completion_done(&p->release))
+		cond_resched();
+	if (p->work_ns) {
+		u64 u0, k0, u, k;
+
+		p->acquire_ns = ktime_get_ns();
+		task_cputime_adjusted(current, &u0, &k0);
+		do {
+			busy_ns(50000);
+			cond_resched();
+			task_cputime_adjusted(current, &u, &k);
+		} while (u - u0 + k - k0 < p->work_ns);
+		p->service_ns = u - u0 + k - k0;
+	}
+	p->release_ns = ktime_get_ns();
+	if (p->nested)
+		up_read(p->nested);
+	up_read(p->sem);
+	p->final_weight = READ_ONCE(current->se.load.weight);
+	if (p->mixed_mutex)
+		mutex_unlock(p->mixed_mutex);
+	complete(&p->finished);
+	return 0;
+}
+
+static int boost_waiter(void *arg)
+{
+	struct peer *p = arg;
+
+	allow_signal(SIGKILL);
+	if (p->fifo)
+		sched_set_fifo(current);
+	else
+		set_user_nice(current, p->nice);
+	if (p->sem && p->mixed_mutex)
+		mutex_lock(p->mixed_mutex);
+	p->prio = READ_ONCE(current->prio);
+	complete_all(&p->started);
+	if (p->sem) {
+		p->request_ns = ktime_get_ns();
+		p->ret = down_write_killable(p->sem);
+		p->acquire_ns = ktime_get_ns();
+		if (!p->ret)
+			up_write(p->sem);
+		if (p->mixed_mutex)
+			mutex_unlock(p->mixed_mutex);
+	} else {
+		p->ret = mutex_lock_killable(p->mixed_mutex);
+		if (!p->ret)
+			mutex_unlock(p->mixed_mutex);
+	}
+	complete(&p->finished);
+	return 0;
+}
+
+static bool boost_weight(struct peer *p, unsigned long nice_weight)
+{
+	unsigned long until = jiffies + WAIT_TIME;
+	unsigned long expected = p->base_weight / 15 * nice_weight;
+
+	do {
+		if (READ_ONCE(p->task->se.load.weight) == expected)
+			return true;
+		usleep_range(1000, 2000);
+	} while (time_before(jiffies, until));
+	pr_info("RWT_BOOST_WEIGHT,expected=%lu,actual=%lu,prio=%d\n", expected,
+		READ_ONCE(p->task->se.load.weight), READ_ONCE(p->task->prio));
+	return false;
+}
+
+static bool boost_cancel(struct peer *p)
+{
+	return !send_sig(SIGKILL, p->task, 1) &&
+	       wait_for_completion_timeout(&p->finished, WAIT_TIME) && p->ret == -EINTR;
+}
+
+static int check_boost(int cpu, int mode)
+{
+	static struct rw_semaphore sem, nested;
+	static struct mutex m;
+	struct peer r = { .sem = &sem }, s = { .sem = &sem };
+	struct peer w = { .sem = &sem, .state = TASK_KILLABLE, .nice = -10 };
+	struct peer h = { .mixed_mutex = &m, .state = TASK_KILLABLE, .fifo = true };
+	int first = task_cpu(current), other = cpumask_next(cpu, cpu_online_mask);
+	bool ok = false;
+
+	if (mode != 2 && other >= nr_cpu_ids)
+		return -EOPNOTSUPP;
+	init_rwsem_pi_boost(&sem);
+	init_rwsem_pi_boost(&nested);
+	mutex_init_pi(&m);
+	if (mode == 0)
+		w.mixed_mutex = &m;
+	if (mode == 1 || mode == 3)
+		r.mixed_mutex = &m;
+	if (mode == 2) {
+		r.nested = &nested;
+		h.sem = &nested;
+		h.mixed_mutex = NULL;
+		h.fifo = false;
+		h.nice = -5;
+		w.nice = 0;
+	}
+	if (start_worker(&r, cpu, boost_reader) ||
+	    !wait_for_completion_timeout(&r.started, WAIT_TIME))
+		goto out;
+	if (mode != 2 && (start_worker(&s, other, boost_reader) ||
+	    !wait_for_completion_timeout(&s.started, WAIT_TIME)))
+		goto out;
+	if (start_worker(&w, first, boost_waiter) || !blocked_on_sem(&w) ||
+	    rcu_access_pointer(sem.pi.drainer) != w.task ||
+	    !boost_weight(&r, mode == 2 ? 1024 : 9548) ||
+	    (s.task && !boost_weight(&s, 9548)))
+		goto out;
+	if (mode == 4) {
+		char pid[16];
+		char *argv[] = { "/rwsem-test-dl", pid, NULL };
+		char *envp[] = { NULL };
+		bool entered;
+
+		snprintf(pid, sizeof(pid), "%d", task_pid_nr(r.task));
+		if (set_cpus_allowed_ptr(r.task, cpu_online_mask) ||
+		    call_usermodehelper(argv[0], argv, envp, UMH_WAIT_PROC))
+			goto out;
+		entered = READ_ONCE(r.task->policy) == SCHED_DEADLINE && boost_weight(&r, 15);
+		sched_set_normal(r.task, 19);
+		ok = entered && boost_weight(&r, 9548) && boost_cancel(&w) &&
+		     boost_weight(&r, 15) && boost_weight(&s, 15);
+		goto out;
+	}
+	if (start_worker(&h, first, boost_waiter) || !blocked_on_sem(&h))
+		goto out;
+	if (mode == 2) {
+		if (rcu_access_pointer(nested.pi.drainer) != h.task ||
+		    !boost_weight(&r, 3121) || !boost_cancel(&h) ||
+		    !boost_weight(&r, 1024))
+			goto out;
+	} else {
+		struct task_struct *target = mode == 0 ? w.task : r.task;
+
+		if (READ_ONCE(target->prio) != h.prio || h.prio >= 100 ||
+		    !boost_weight(&r, mode == 0 ? 88761 : 15) ||
+		    !boost_weight(&s, mode == 0 ? 88761 : 9548))
+			goto out;
+		if (mode == 1 && (!boost_cancel(&w) || !boost_weight(&s, 15)))
+			goto out;
+		if (!boost_cancel(&h) || READ_ONCE(target->prio) < 100 ||
+		    !boost_weight(&r, mode == 1 ? 15 : 9548) ||
+		    !boost_weight(&s, mode == 1 ? 15 : 9548))
+			goto out;
+	}
+	if (mode != 1) {
+		if (!boost_cancel(&w))
+			goto out;
+	}
+	if (!boost_weight(&r, 15) || (s.task && !boost_weight(&s, 15)))
+		goto out;
+	/* In mode 0, make the same lock enter another drain before reader exit. */
+	if (mode == 0) {
+		stop_peer(&w);
+		w.task = NULL;
+		w.nice = -5;
+		if (start_worker(&w, first, boost_waiter) || !blocked_on_sem(&w) ||
+		    !boost_weight(&r, 3121) || !boost_weight(&s, 3121))
+			goto out;
+	}
+	ok = true;
+out:
+	if (h.task && !completion_done(&h.finished))
+		send_sig(SIGKILL, h.task, 1);
+	if (!ok && w.task && !completion_done(&w.finished))
+		send_sig(SIGKILL, w.task, 1);
+	stop_peer(&r);
+	stop_peer(&s);
+	stop_peer(&w);
+	stop_peer(&h);
+	mutex_destroy(&m);
+	ok &= r.base_weight == r.final_weight && s.base_weight == s.final_weight &&
+	      !rwsem_is_locked(&sem) && !rwsem_is_locked(&nested) &&
+	      !rcu_access_pointer(sem.pi.drainer) && !rcu_access_pointer(nested.pi.drainer);
+	pr_info("RWT_BOOST,%d,%d,%d,%d,%s\n", mode, cpu, other, w.ret,
+		ok ? "PASS" : "FAIL");
+	return ok ? 0 : -EINVAL;
+}
+static int boost_hog(void *arg)
+{
+	struct peer *p = arg;
+
+	complete(&p->started);
+	while (!kthread_should_stop()) {
+		busy_ns(50000);
+		cond_resched();
+	}
+	return 0;
+}
+
+static int boost_inversion(int cpu, int count, int round)
+{
+	static struct rw_semaphore sem;
+	struct peer w = { .sem = &sem, .state = TASK_KILLABLE, .nice = -10 };
+	struct peer *r, *hog;
+	u64 gate = 0, go = 0, last = 0, launch = 0, service = 0;
+	unsigned long until;
+	bool ok = false;
+	int i;
+
+	r = kcalloc(count * 2, sizeof(*r), GFP_KERNEL);
+	if (!r)
+		return -ENOMEM;
+	hog = r + count;
+	init_comparison_sem(&sem);
+	for (i = 0; i < count; i++) {
+		r[i].sem = &sem;
+		r[i].work_ns = mixed_hold ? (i % 4 + 1) * 1000000ULL : 2500000;
+		if (start_worker(&r[i], cpu, boost_reader) ||
+		    !wait_for_completion_timeout(&r[i].started, WAIT_TIME))
+			goto out;
+		if ((!dense_rq || !i) && (start_worker(&hog[i], cpu, boost_hog) ||
+		    !wait_for_completion_timeout(&hog[i].started, WAIT_TIME)))
+			goto out;
+		if (!dense_rq)
+			cpu = cpumask_next(cpu, cpu_online_mask);
+	}
+	if (start_worker(&w, task_cpu(current), boost_waiter) || !blocked_on_sem(&w) ||
+	    atomic_read(&sem.pi.readers) != count || gate_owner(&sem) != w.task)
+		goto out;
+	gate = ktime_get_ns();
+	until = jiffies + WAIT_TIME;
+	do {
+		for (i = 0; i < count; i++)
+			if (READ_ONCE(r[i].task->se.load.weight) !=
+			    r[i].base_weight / 15 * (boost_mode ? 9548 : 15))
+				break;
+		if (i == count)
+			break;
+		usleep_range(100, 200);
+	} while (time_before(jiffies, until));
+	if (i != count)
+		goto out;
+	go = ktime_get_ns();
+	for (i = 0; i < count; i++)
+		complete(&r[i].release);
+	ok = wait_for_completion_timeout(&w.finished, 8 * HZ) && !w.ret;
+out:
+	for (i = 0; i < count; i++) {
+		stop_peer(&hog[i]);
+		stop_peer(&r[i]);
+		ok &= r[i].base_weight == r[i].final_weight;
+		if (r[i].release_ns > last) {
+			last = r[i].release_ns;
+			launch = r[i].acquire_ns;
+		}
+		service += r[i].service_ns;
+	}
+	stop_peer(&w);
+	kfree(r);
+	ok &= !rwsem_is_locked(&sem);
+	pr_info("RWT_SCALE_DRAIN,%d,%d,%d,%d,%d,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%s\n",
+		boost_mode, dense_rq, mixed_hold, count, round,
+		ok ? gate - w.request_ns : 0, ok ? go - gate : 0,
+		ok ? w.acquire_ns - w.request_ns : 0, ok ? w.acquire_ns - go : 0,
+		ok ? launch - go : 0, ok ? last - launch : 0, service,
+		ok ? "PASS" : "FAIL");
+	return ok ? 0 : -EINVAL;
+}
+static int boost_migrate(int cpu, int round)
+{
+	struct rw_semaphore sem;
+	struct peer r = { .sem = &sem };
+	struct peer w = { .sem = &sem, .state = TASK_KILLABLE, .nice = -10 };
+	int other = cpumask_last(cpu_online_mask), ret;
+	u64 start, elapsed = 0, visible = 0;
+	bool ok = false;
+
+	if (other == cpu)
+		return -EOPNOTSUPP;
+	init_comparison_sem(&sem);
+	if (start_worker(&r, cpu, boost_reader) ||
+	    !wait_for_completion_timeout(&r.started, WAIT_TIME) ||
+	    start_worker(&w, task_cpu(current), boost_waiter) || !blocked_on_sem(&w) ||
+	    atomic_read(&sem.pi.readers) != 1 || gate_owner(&sem) != w.task ||
+	    !boost_weight(&r, boost_mode ? 9548 : 15))
+		goto out;
+	start = ktime_get_ns();
+	ret = set_cpus_allowed_ptr(r.task, cpumask_of(other));
+	elapsed = ktime_get_ns() - start;
+	ok = !ret && task_cpu(r.task) == other &&
+	     boost_weight(&r, boost_mode ? 9548 : 15);
+	visible = ktime_get_ns() - start;
+out:
+	stop_peer(&r);
+	stop_peer(&w);
+	ok &= r.base_weight == r.final_weight && !w.ret && !rwsem_is_locked(&sem);
+	pr_info("RWT_SCALE_MIGRATE,%d,%d,%d,%d,%llu,%llu,%s\n", boost_mode, round,
+		cpu, other, elapsed, visible, ok ? "PASS" : "FAIL");
+	return ok ? 0 : -EINVAL;
+}
+
+static int boost_sampling(int cpu, int count)
+{
+	struct rw_semaphore sem;
+	struct peer w = { .sem = &sem, .state = TASK_KILLABLE, .nice = -10 };
+	struct peer *r;
+	bool dense = suite == 11;
+	u64 elapsed = 0;
+	int i, err = -EINVAL;
+
+	r = kcalloc(count, sizeof(*r), GFP_KERNEL);
+	if (!r)
+		return -ENOMEM;
+	init_comparison_sem(&sem);
+	for (i = 0; i < count; i++) {
+		r[i].sem = &sem;
+		if (start_worker(&r[i], cpu, boost_reader) ||
+		    !wait_for_completion_timeout(&r[i].started, WAIT_TIME))
+			goto out;
+		if (!dense)
+			cpu = cpumask_next(cpu, cpu_online_mask);
+	}
+	if (dense) {
+		if (start_worker(&w, task_cpu(current), boost_waiter) || !blocked_on_sem(&w) ||
+		    atomic_read(&sem.pi.readers) != count || gate_owner(&sem) != w.task)
+			goto out;
+		for (i = 0; i < count; i++)
+			if (!boost_weight(&r[i], 9548))
+				goto out;
+		elapsed = ktime_get_ns() - w.request_ns;
+		if (!boost_cancel(&w))
+			goto out;
+		for (i = 0; i < count; i++)
+			if (!boost_weight(&r[i], 15))
+				goto out;
+	}
+	if (!dense)
+		msleep(300);
+	err = 0;
+out:
+	for (i = 0; i < count; i++) {
+		stop_peer(&r[i]);
+		if (r[i].base_weight != r[i].final_weight)
+			err = -EINVAL;
+	}
+	stop_peer(&w);
+	kfree(r);
+	if (rwsem_is_locked(&sem))
+		err = -EINVAL;
+	if (dense)
+		pr_info("RWT_FAST_DENSE,%d,%llu,%s\n", count, elapsed, err ? "FAIL" : "PASS");
+	return err;
+}
+
+struct slot_check {
+	struct peer reader;
+	struct completion dropped, exit;
+	struct rw_semaphore sem[5];
+};
+
+static int slot_reader(void *arg)
+{
+	struct peer *p = arg;
+	struct slot_check *s = container_of(p, struct slot_check, reader);
+	int i;
+
+	set_user_nice(current, 19);
+	p->base_weight = READ_ONCE(current->se.load.weight);
+	for (i = 0; i < ARRAY_SIZE(s->sem); i++)
+		down_read(&s->sem[i]);
+	complete(&p->started);
+	while (!completion_done(&p->release))
+		cond_resched();
+	up_read(&s->sem[0]);
+	complete(&s->dropped);
+	while (!completion_done(&s->exit))
+		cond_resched();
+	for (i = ARRAY_SIZE(s->sem) - 1; i > 0; i--)
+		up_read(&s->sem[i]);
+	p->final_weight = READ_ONCE(current->se.load.weight);
+	return 0;
+}
+
+static int check_boost_slots(int cpu)
+{
+	static struct slot_check s;
+	struct peer fifth = { .sem = &s.sem[4], .nice = -10, .state = TASK_KILLABLE };
+	struct peer first = { .sem = &s.sem[0], .nice = -5, .state = TASK_KILLABLE };
+	int i;
+	bool ok = false;
+
+	s.reader.task = NULL;
+	init_completion(&s.dropped);
+	init_completion(&s.exit);
+	init_rwsem_pi_boost(&s.sem[0]);
+	init_rwsem_pi_boost(&s.sem[1]);
+	init_rwsem_pi_boost(&s.sem[2]);
+	init_rwsem_pi_boost(&s.sem[3]);
+	init_rwsem_pi_boost(&s.sem[4]);
+	if (start_worker(&s.reader, cpu, slot_reader) ||
+	    !wait_for_completion_timeout(&s.reader.started, WAIT_TIME) ||
+	    start_worker(&fifth, task_cpu(current), boost_waiter) || !blocked_on_sem(&fifth) ||
+	    rcu_access_pointer(s.sem[4].pi.drainer) != fifth.task ||
+	    start_worker(&first, task_cpu(current), boost_waiter) || !blocked_on_sem(&first) ||
+	    rcu_access_pointer(s.sem[0].pi.drainer) != first.task ||
+	    !boost_weight(&s.reader, 3121) || !boost_cancel(&first))
+		goto out;
+	complete(&s.reader.release);
+	if (!wait_for_completion_timeout(&s.dropped, WAIT_TIME))
+		goto out;
+	/* Freeing a slot does not register an existing fifth hold. */
+	msleep(30);
+	ok = !rcu_access_pointer(s.sem[0].pi.drainer) &&
+	     rcu_access_pointer(s.sem[4].pi.drainer) == fifth.task &&
+	     READ_ONCE(s.reader.task->se.load.weight) == s.reader.base_weight;
+out:
+	complete(&s.exit);
+	stop_peer(&s.reader);
+	stop_peer(&first);
+	stop_peer(&fifth);
+	ok &= s.reader.base_weight == s.reader.final_weight && !fifth.ret;
+	for (i = 0; i < ARRAY_SIZE(s.sem); i++)
+		ok &= !rwsem_is_locked(&s.sem[i]) && !rcu_access_pointer(s.sem[i].pi.drainer);
+	return result("boost_slots_four_of_five", ok);
+}
+
+#endif
+
 static int __init rwsem_pi_test_init(void)
 {
 	int first = cpumask_first(cpu_online_mask);
@@ -1064,6 +1552,11 @@ static int __init rwsem_pi_test_init(void)
 		const int mixes[] = {8, 7, 4, 0};
 
 		err = -EINVAL;
+		if (writers != -1) {
+			if (readers > 0 && readers <= 16 && writers >= 0 && writers <= 17 - readers)
+				err = comparison_load(readers);
+			goto restore;
+		}
 		for (i = 0; i < ARRAY_SIZE(mixes); i++) {
 			if (readers != -1 && readers != mixes[i])
 				continue;
@@ -1100,6 +1593,50 @@ static int __init rwsem_pi_test_init(void)
 	case 5:
 		err = uncontended();
 		goto restore;
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	case 6:
+		for (i = 0; i < 4 && !err; i++)
+			err = check_boost(cpu, i);
+		goto restore;
+	case 7:
+		if (!pi_mode || readers < 1 || readers > 16 ||
+		    (!dense_rq && readers >= num_online_cpus()) ||
+		    rounds < 1 || rounds > 100) {
+			err = -EINVAL;
+			goto restore;
+		}
+		for (i = 0; i < rounds && !err; i++)
+			err = boost_inversion(cpu, readers, i);
+		goto restore;
+	case 8:
+		if (!pi_mode) {
+			err = -EINVAL;
+			goto restore;
+		}
+		if (rounds < 1 || rounds > 100) {
+			err = -EINVAL;
+			goto restore;
+		}
+		for (i = 0; i < rounds && !err; i++)
+			err = boost_migrate(cpu, i);
+		goto restore;
+	case 9:
+		if (!pi_mode || readers < 1 || readers >= num_online_cpus())
+			err = -EINVAL;
+		else
+			err = boost_sampling(cpu, readers);
+		goto restore;
+	case 11:
+		err = pi_mode && boost_mode && readers > 0 && readers <= 16 ?
+			boost_sampling(cpu, readers) : -EINVAL;
+		goto restore;
+	case 12:
+		err = check_boost(cpu, 4);
+		goto restore;
+	case 13:
+		err = check_boost_slots(cpu);
+		goto restore;
+#endif
 	default:
 		err = -EINVAL;
 		goto restore;
