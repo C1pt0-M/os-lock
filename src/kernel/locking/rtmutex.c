@@ -19,6 +19,7 @@
 #include <linux/sched/wake_q.h>
 #include <linux/sched/debug.h>
 #include <linux/timer.h>
+#include <linux/lock_pi_stats.h>
 
 #include "rtmutex_common.h"
 
@@ -384,6 +385,7 @@ rt_mutex_dequeue_pi(struct task_struct *task, struct rt_mutex_waiter *waiter)
 static void rt_mutex_adjust_prio(struct task_struct *p)
 {
 	struct task_struct *pi_task = NULL;
+	int old_prio = p->prio;
 
 	lockdep_assert_held(&p->pi_lock);
 
@@ -391,6 +393,10 @@ static void rt_mutex_adjust_prio(struct task_struct *p)
 		pi_task = task_top_pi_waiter(p)->task;
 
 	rt_mutex_setprio(p, pi_task);
+	if (p->prio < old_prio)
+		lock_pi_stats_inc(LOCK_PI_STAT_BOOST);
+	else if (p->prio > old_prio)
+		lock_pi_stats_inc(LOCK_PI_STAT_DEBOOST);
 }
 
 /*
@@ -507,6 +513,7 @@ static int rt_mutex_adjust_prio_chain(struct task_struct *task,
 	bool requeue = true;
 
 	detect_deadlock = rt_mutex_cond_detect_deadlock(orig_waiter, chwalk);
+	lock_pi_stats_inc(LOCK_PI_STAT_CHAIN_WALK);
 
 	/*
 	 * The (de)boosting is a step by step approach with a lot of
@@ -754,6 +761,7 @@ static int rt_mutex_adjust_prio_chain(struct task_struct *task,
 	}
 
 	/* [10] Grab the next task, i.e. the owner of @lock */
+	lock_pi_stats_record_chain_depth(orig_lock ? depth + 1 : depth);
 	task = get_task_struct(rt_mutex_owner(lock));
 	raw_spin_lock(&task->pi_lock);
 
@@ -1124,6 +1132,8 @@ static void remove_waiter(struct rt_mutex *lock,
 
 	if (!waiter_task) /* never enqueued */
 		return;
+
+	lock_pi_stats_inc(LOCK_PI_STAT_CANCEL);
 
 	raw_spin_lock(&waiter_task->pi_lock);
 	rt_mutex_dequeue(lock, waiter);

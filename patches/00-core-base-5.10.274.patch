@@ -1,3 +1,37 @@
+diff --git a/include/linux/lock_pi_stats.h b/include/linux/lock_pi_stats.h
+new file mode 100644
+index 000000000..435ad163e
+--- /dev/null
++++ b/include/linux/lock_pi_stats.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_LOCK_PI_STATS_H
++#define _LINUX_LOCK_PI_STATS_H
++
++#include <linux/types.h>
++
++enum lock_pi_stat_id {
++	LOCK_PI_STAT_BOOST,
++	LOCK_PI_STAT_DEBOOST,
++	LOCK_PI_STAT_CHAIN_WALK,
++	LOCK_PI_STAT_CANCEL,
++	LOCK_PI_STAT_RW_DRAIN,
++	LOCK_PI_STAT_BOOST_C_ENQUEUE,
++	LOCK_PI_STAT_BOOST_C_REWEIGHT_UP,
++	LOCK_PI_STAT_BOOST_C_REWEIGHT_DOWN,
++	LOCK_PI_STAT_BOOST_C_SLOT_FULL,
++	LOCK_PI_STAT_NR
++};
++
++#ifdef CONFIG_LOCK_PI_STATS
++void lock_pi_stats_inc(enum lock_pi_stat_id id);
++void lock_pi_stats_record_chain_depth(unsigned int depth);
++#else
++static inline void lock_pi_stats_inc(enum lock_pi_stat_id id) { }
++static inline void lock_pi_stats_record_chain_depth(unsigned int depth) { }
++#endif
++
++#endif /* _LINUX_LOCK_PI_STATS_H */
 diff --git a/include/linux/mutex.h b/include/linux/mutex.h
 index bc20db59f..432333f42 100644
 --- a/include/linux/mutex.h
@@ -353,10 +387,10 @@ index 1c5bd595f..d0eb57bd5 100644
  #ifdef CONFIG_CGROUP_SCHED
  	struct task_group		*sched_task_group;
 diff --git a/kernel/Kconfig.locks b/kernel/Kconfig.locks
-index 3de8fd118..ab0b2f65a 100644
+index 3de8fd118..e77b67b79 100644
 --- a/kernel/Kconfig.locks
 +++ b/kernel/Kconfig.locks
-@@ -228,6 +228,47 @@ config MUTEX_SPIN_ON_OWNER
+@@ -228,6 +228,58 @@ config MUTEX_SPIN_ON_OWNER
  	def_bool y
  	depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW
  
@@ -401,14 +435,25 @@ index 3de8fd118..ab0b2f65a 100644
 +	  Without this option the type and six operations map to native rwlock_t;
 +	  callers must also obey native non-sleeping critical-section rules.
 +
++config LOCK_PI_STATS
++	bool "Runtime statistics for opt-in PI locks (/proc/lock_pi_stats)"
++	default n
++	depends on PROC_FS && (MUTEX_PI || RWSEM_PI || RWLOCK_PI)
++	help
++	  Expose lightweight runtime counters for PI priority boosting,
++	  multi-hop chain propagation, rwbase drain waits, and rwsem
++	  scheduler boost via /proc/lock_pi_stats (write "0" to reset).
++	  Counters are updated only on slow/boost paths and do not change
++	  lock object sizes.
++
  config RWSEM_SPIN_ON_OWNER
         def_bool y
         depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW
 diff --git a/kernel/locking/Makefile b/kernel/locking/Makefile
-index 6d11cfb9b..f9904e3b7 100644
+index 6d11cfb9b..ae9754a1d 100644
 --- a/kernel/locking/Makefile
 +++ b/kernel/locking/Makefile
-@@ -32,3 +32,9 @@ obj-$(CONFIG_QUEUED_RWLOCKS) += qrwlock.o
+@@ -32,3 +32,10 @@ obj-$(CONFIG_QUEUED_RWLOCKS) += qrwlock.o
  obj-$(CONFIG_LOCK_TORTURE_TEST) += locktorture.o
  obj-$(CONFIG_WW_MUTEX_SELFTEST) += test-ww_mutex.o
  obj-$(CONFIG_LOCK_EVENT_COUNTS) += lock_events.o
@@ -418,6 +463,122 @@ index 6d11cfb9b..f9904e3b7 100644
 +endif
 +
 +obj-$(CONFIG_RWLOCK_PI) += rwlock_pi.o
++obj-$(CONFIG_LOCK_PI_STATS) += lock_pi_stats.o
+diff --git a/kernel/locking/lock_pi_stats.c b/kernel/locking/lock_pi_stats.c
+new file mode 100644
+index 000000000..b4af738ad
+--- /dev/null
++++ b/kernel/locking/lock_pi_stats.c
+@@ -0,0 +1,109 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Lightweight runtime observability counters for opt-in PI locks and
++ * rwsem scheduler boost, exposed via /proc/lock_pi_stats.
++ */
++#include <linux/atomic.h>
++#include <linux/cpumask.h>
++#include <linux/init.h>
++#include <linux/lock_pi_stats.h>
++#include <linux/percpu.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++
++struct lock_pi_cpu_stats {
++	unsigned long cnt[LOCK_PI_STAT_NR];
++};
++
++static DEFINE_PER_CPU(struct lock_pi_cpu_stats, lock_pi_cpu_stats);
++static atomic_t lock_pi_max_chain_depth = ATOMIC_INIT(0);
++
++static const char * const lock_pi_stat_names[LOCK_PI_STAT_NR] = {
++	[LOCK_PI_STAT_BOOST]			= "pi_boost",
++	[LOCK_PI_STAT_DEBOOST]			= "pi_deboost",
++	[LOCK_PI_STAT_CHAIN_WALK]		= "pi_chain_walk",
++	[LOCK_PI_STAT_CANCEL]			= "pi_waiter_cancel",
++	[LOCK_PI_STAT_RW_DRAIN]			= "rwbase_pi_drain_sleep",
++	[LOCK_PI_STAT_BOOST_C_ENQUEUE]		= "boost_c_lazy_enqueue",
++	[LOCK_PI_STAT_BOOST_C_REWEIGHT_UP]	= "boost_c_reweight_up",
++	[LOCK_PI_STAT_BOOST_C_REWEIGHT_DOWN]	= "boost_c_reweight_down",
++	[LOCK_PI_STAT_BOOST_C_SLOT_FULL]	= "boost_c_slot_full",
++};
++
++void lock_pi_stats_inc(enum lock_pi_stat_id id)
++{
++	if ((unsigned int)id < LOCK_PI_STAT_NR)
++		this_cpu_inc(lock_pi_cpu_stats.cnt[id]);
++}
++
++void lock_pi_stats_record_chain_depth(unsigned int depth)
++{
++	int cur = atomic_read(&lock_pi_max_chain_depth);
++
++	while ((int)depth > cur) {
++		if (atomic_try_cmpxchg(&lock_pi_max_chain_depth, &cur, (int)depth))
++			break;
++	}
++}
++
++static int lock_pi_stats_show(struct seq_file *m, void *v)
++{
++	int i, cpu;
++
++	seq_puts(m, "# opt-in PI lock runtime statistics (write 0 to reset)\n");
++	for (i = 0; i < LOCK_PI_STAT_NR; i++) {
++		u64 sum = 0;
++
++		for_each_possible_cpu(cpu)
++			sum += READ_ONCE(per_cpu(lock_pi_cpu_stats.cnt[i], cpu));
++		seq_printf(m, "%-24s %llu\n", lock_pi_stat_names[i], sum);
++	}
++	seq_printf(m, "%-24s %d\n", "pi_max_chain_depth",
++		   atomic_read(&lock_pi_max_chain_depth));
++	return 0;
++}
++
++static int lock_pi_stats_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, lock_pi_stats_show, NULL);
++}
++
++static ssize_t lock_pi_stats_write(struct file *file, const char __user *ubuf,
++				   size_t count, loff_t *ppos)
++{
++	char buf[8];
++	size_t len = min(count, sizeof(buf) - 1);
++	int cpu, i;
++
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++	if (buf[0] != '0')
++		return -EINVAL;
++
++	for_each_possible_cpu(cpu) {
++		struct lock_pi_cpu_stats *s = per_cpu_ptr(&lock_pi_cpu_stats, cpu);
++
++		for (i = 0; i < LOCK_PI_STAT_NR; i++)
++			WRITE_ONCE(s->cnt[i], 0);
++	}
++	atomic_set(&lock_pi_max_chain_depth, 0);
++	return count;
++}
++
++static const struct proc_ops lock_pi_stats_proc_ops = {
++	.proc_open	= lock_pi_stats_open,
++	.proc_read	= seq_read,
++	.proc_write	= lock_pi_stats_write,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= single_release,
++};
++
++static int __init lock_pi_stats_init(void)
++{
++	if (!proc_create("lock_pi_stats", 0644, NULL, &lock_pi_stats_proc_ops))
++		pr_warn("lock_pi_stats: failed to create /proc/lock_pi_stats\n");
++	return 0;
++}
++late_initcall(lock_pi_stats_init);
 diff --git a/kernel/locking/locktorture.c b/kernel/locking/locktorture.c
 index 62d215b2e..50e3610cd 100644
 --- a/kernel/locking/locktorture.c
@@ -704,10 +865,18 @@ index 860619016..f9a31d5af 100644
  		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
  
 diff --git a/kernel/locking/rtmutex.c b/kernel/locking/rtmutex.c
-index 9cfe7f0aa..c1d4b98e3 100644
+index 9cfe7f0aa..72182514c 100644
 --- a/kernel/locking/rtmutex.c
 +++ b/kernel/locking/rtmutex.c
-@@ -26,7 +26,9 @@
+@@ -19,6 +19,7 @@
+ #include <linux/sched/wake_q.h>
+ #include <linux/sched/debug.h>
+ #include <linux/timer.h>
++#include <linux/lock_pi_stats.h>
+ 
+ #include "rtmutex_common.h"
+ 
+@@ -26,7 +27,9 @@
   * lock->owner state tracking:
   *
   * lock->owner holds the task_struct pointer of the owner. Bit 0
@@ -718,7 +887,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
   *
   * owner	bit0
   * NULL		0	lock is free (fast acquire possible)
-@@ -49,15 +51,32 @@
+@@ -49,15 +52,32 @@
   * set this bit before looking at the lock.
   */
  
@@ -755,7 +924,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  }
  
  static inline void clear_rt_mutex_waiters(struct rt_mutex *lock)
-@@ -66,7 +85,7 @@ static inline void clear_rt_mutex_waiters(struct rt_mutex *lock)
+@@ -66,7 +86,7 @@ static inline void clear_rt_mutex_waiters(struct rt_mutex *lock)
  			((unsigned long)lock->owner & ~RT_MUTEX_HAS_WAITERS);
  }
  
@@ -764,7 +933,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  {
  	unsigned long owner, *p = (unsigned long *) &lock->owner;
  
-@@ -132,8 +151,12 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
+@@ -132,8 +152,12 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
  	 * still set.
  	 */
  	owner = READ_ONCE(*p);
@@ -779,7 +948,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  }
  
  /*
-@@ -141,8 +164,25 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
+@@ -141,8 +165,25 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
   * set up.
   */
  #ifndef CONFIG_DEBUG_RT_MUTEXES
@@ -807,7 +976,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  
  /*
   * Callers must hold the ->wait_lock -- which is the whole purpose as we force
-@@ -151,12 +191,19 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
+@@ -151,12 +192,19 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
   */
  static inline void mark_rt_mutex_waiters(struct rt_mutex *lock)
  {
@@ -832,7 +1001,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  }
  
  /*
-@@ -170,6 +217,7 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
+@@ -170,6 +218,7 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
  	__releases(lock->wait_lock)
  {
  	struct task_struct *owner = rt_mutex_owner(lock);
@@ -840,7 +1009,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  
  	clear_rt_mutex_waiters(lock);
  	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
-@@ -197,12 +245,12 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
+@@ -197,12 +246,12 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
  	 *					lock(wait_lock);
  	 *					acquire(lock);
  	 */
@@ -856,7 +1025,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  
  static inline void mark_rt_mutex_waiters(struct rt_mutex *lock)
  {
-@@ -217,7 +265,7 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
+@@ -217,7 +266,7 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
  					unsigned long flags)
  	__releases(lock->wait_lock)
  {
@@ -865,7 +1034,42 @@ index 9cfe7f0aa..c1d4b98e3 100644
  	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
  	return true;
  }
-@@ -1039,7 +1087,7 @@ static void mark_wakeup_next_waiter(struct wake_q_head *wake_q,
+@@ -336,6 +385,7 @@ rt_mutex_dequeue_pi(struct task_struct *task, struct rt_mutex_waiter *waiter)
+ static void rt_mutex_adjust_prio(struct task_struct *p)
+ {
+ 	struct task_struct *pi_task = NULL;
++	int old_prio = p->prio;
+ 
+ 	lockdep_assert_held(&p->pi_lock);
+ 
+@@ -343,6 +393,10 @@ static void rt_mutex_adjust_prio(struct task_struct *p)
+ 		pi_task = task_top_pi_waiter(p)->task;
+ 
+ 	rt_mutex_setprio(p, pi_task);
++	if (p->prio < old_prio)
++		lock_pi_stats_inc(LOCK_PI_STAT_BOOST);
++	else if (p->prio > old_prio)
++		lock_pi_stats_inc(LOCK_PI_STAT_DEBOOST);
+ }
+ 
+ /*
+@@ -459,6 +513,7 @@ static int rt_mutex_adjust_prio_chain(struct task_struct *task,
+ 	bool requeue = true;
+ 
+ 	detect_deadlock = rt_mutex_cond_detect_deadlock(orig_waiter, chwalk);
++	lock_pi_stats_inc(LOCK_PI_STAT_CHAIN_WALK);
+ 
+ 	/*
+ 	 * The (de)boosting is a step by step approach with a lot of
+@@ -706,6 +761,7 @@ static int rt_mutex_adjust_prio_chain(struct task_struct *task,
+ 	}
+ 
+ 	/* [10] Grab the next task, i.e. the owner of @lock */
++	lock_pi_stats_record_chain_depth(orig_lock ? depth + 1 : depth);
+ 	task = get_task_struct(rt_mutex_owner(lock));
+ 	raw_spin_lock(&task->pi_lock);
+ 
+@@ -1039,7 +1095,7 @@ static void mark_wakeup_next_waiter(struct wake_q_head *wake_q,
  	 * slow path making sure no task of lower priority than
  	 * the top waiter can steal this lock.
  	 */
@@ -874,7 +1078,16 @@ index 9cfe7f0aa..c1d4b98e3 100644
  
  	/*
  	 * We deboosted before waking the top waiter task such that we don't
-@@ -1179,19 +1227,12 @@ __rt_mutex_slowlock(struct rt_mutex *lock, int state,
+@@ -1077,6 +1133,8 @@ static void remove_waiter(struct rt_mutex *lock,
+ 	if (!waiter_task) /* never enqueued */
+ 		return;
+ 
++	lock_pi_stats_inc(LOCK_PI_STAT_CANCEL);
++
+ 	raw_spin_lock(&waiter_task->pi_lock);
+ 	rt_mutex_dequeue(lock, waiter);
+ 	waiter_task->pi_blocked_on = NULL;
+@@ -1179,19 +1237,12 @@ __rt_mutex_slowlock(struct rt_mutex *lock, int state,
  		if (try_to_take_rt_mutex(lock, current, waiter))
  			break;
  
@@ -900,7 +1113,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  
  		raw_spin_unlock_irq(&lock->wait_lock);
  
-@@ -1229,9 +1270,32 @@ static void rt_mutex_handle_deadlock(int res, int detect_deadlock,
+@@ -1229,9 +1280,32 @@ static void rt_mutex_handle_deadlock(int res, int detect_deadlock,
  	}
  }
  
@@ -936,7 +1149,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  static int __sched
  rt_mutex_slowlock(struct rt_mutex *lock, int state,
  		  struct hrtimer_sleeper *timeout,
-@@ -1239,7 +1303,7 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
+@@ -1239,7 +1313,7 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
  {
  	struct rt_mutex_waiter waiter;
  	unsigned long flags;
@@ -945,7 +1158,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  
  	rt_mutex_init_waiter(&waiter);
  
-@@ -1259,30 +1323,7 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
+@@ -1259,30 +1333,7 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
  		return 0;
  	}
  
@@ -977,7 +1190,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
  
  	/* Remove pending timer: */
-@@ -1302,7 +1343,7 @@ static inline int __rt_mutex_slowtrylock(struct rt_mutex *lock)
+@@ -1302,7 +1353,7 @@ static inline int __rt_mutex_slowtrylock(struct rt_mutex *lock)
  	 * try_to_take_rt_mutex() sets the lock waiters bit
  	 * unconditionally. Clean this up.
  	 */
@@ -986,7 +1199,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  
  	return ret;
  }
-@@ -1409,12 +1450,12 @@ static bool __sched rt_mutex_slowunlock(struct rt_mutex *lock,
+@@ -1409,12 +1460,12 @@ static bool __sched rt_mutex_slowunlock(struct rt_mutex *lock,
   * architecture does not support cmpxchg or when debugging is enabled.
   */
  static inline int
@@ -1001,7 +1214,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  		return 0;
  
  	return slowfn(lock, state, NULL, RT_MUTEX_MIN_CHAINWALK);
-@@ -1429,17 +1470,17 @@ rt_mutex_timed_fastlock(struct rt_mutex *lock, int state,
+@@ -1429,17 +1480,17 @@ rt_mutex_timed_fastlock(struct rt_mutex *lock, int state,
  				      enum rtmutex_chainwalk chwalk))
  {
  	if (chwalk == RT_MUTEX_MIN_CHAINWALK &&
@@ -1022,7 +1235,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  		return 1;
  
  	return slowfn(lock);
-@@ -1457,25 +1498,78 @@ void rt_mutex_postunlock(struct wake_q_head *wake_q)
+@@ -1457,25 +1508,78 @@ void rt_mutex_postunlock(struct wake_q_head *wake_q)
  }
  
  static inline void
@@ -1104,7 +1317,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  }
  
  #ifdef CONFIG_DEBUG_LOCK_ALLOC
-@@ -1521,7 +1615,7 @@ int __sched rt_mutex_lock_interruptible(struct rt_mutex *lock)
+@@ -1521,7 +1625,7 @@ int __sched rt_mutex_lock_interruptible(struct rt_mutex *lock)
  	might_sleep();
  
  	mutex_acquire(&lock->dep_map, 0, 0, _RET_IP_);
@@ -1113,7 +1326,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  	if (ret)
  		mutex_release(&lock->dep_map, _RET_IP_);
  
-@@ -1591,7 +1685,7 @@ int __sched rt_mutex_trylock(struct rt_mutex *lock)
+@@ -1591,7 +1695,7 @@ int __sched rt_mutex_trylock(struct rt_mutex *lock)
  	if (WARN_ON_ONCE(in_irq() || in_nmi() || in_serving_softirq()))
  		return 0;
  
@@ -1122,7 +1335,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  	if (ret)
  		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
  
-@@ -1607,7 +1701,7 @@ EXPORT_SYMBOL_GPL(rt_mutex_trylock);
+@@ -1607,7 +1711,7 @@ EXPORT_SYMBOL_GPL(rt_mutex_trylock);
  void __sched rt_mutex_unlock(struct rt_mutex *lock)
  {
  	mutex_release(&lock->dep_map, _RET_IP_);
@@ -1131,7 +1344,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  }
  EXPORT_SYMBOL_GPL(rt_mutex_unlock);
  
-@@ -1727,7 +1821,7 @@ void rt_mutex_init_proxy_locked(struct rt_mutex *lock,
+@@ -1727,7 +1831,7 @@ void rt_mutex_init_proxy_locked(struct rt_mutex *lock,
  void rt_mutex_proxy_unlock(struct rt_mutex *lock)
  {
  	debug_rt_mutex_proxy_unlock(lock);
@@ -1140,7 +1353,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  }
  
  /**
-@@ -1864,7 +1958,7 @@ int rt_mutex_wait_proxy_lock(struct rt_mutex *lock,
+@@ -1864,7 +1968,7 @@ int rt_mutex_wait_proxy_lock(struct rt_mutex *lock,
  	 * try_to_take_rt_mutex() sets the waiter bit unconditionally. We might
  	 * have to fix that up.
  	 */
@@ -1149,7 +1362,7 @@ index 9cfe7f0aa..c1d4b98e3 100644
  	raw_spin_unlock_irq(&lock->wait_lock);
  
  	return ret;
-@@ -1920,7 +2014,7 @@ bool rt_mutex_cleanup_proxy_lock(struct rt_mutex *lock,
+@@ -1920,7 +2024,7 @@ bool rt_mutex_cleanup_proxy_lock(struct rt_mutex *lock,
  	 * try_to_take_rt_mutex() sets the waiter bit unconditionally. We might
  	 * have to fix that up.
  	 */
@@ -1199,11 +1412,12 @@ index ca6fb4890..79376c344 100644
   */
 diff --git a/kernel/locking/rwbase_pi.c b/kernel/locking/rwbase_pi.c
 new file mode 100644
-index 000000000..b539b778a
+index 000000000..211488a15
 --- /dev/null
 +++ b/kernel/locking/rwbase_pi.c
-@@ -0,0 +1,159 @@
+@@ -0,0 +1,165 @@
 +// SPDX-License-Identifier: GPL-2.0
++#include <linux/lock_pi_stats.h>
 +#include <linux/sched.h>
 +#include <linux/sched/debug.h>
 +#include <linux/sched/signal.h>
@@ -1286,6 +1500,7 @@ index 000000000..b539b778a
 +__rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state,
 +		       struct task_struct __rcu **drainer)
 +{
++	bool drained = false;
 +	int ret;
 +
 +	ret = rt_mutex_lock_nolockdep(gate, state);
@@ -1305,6 +1520,10 @@ index 000000000..b539b778a
 +		}
 +		if (signal_pending_state(state, current))
 +			break;
++		if (!drained) {
++			lock_pi_stats_inc(LOCK_PI_STAT_RW_DRAIN);
++			drained = true;
++		}
 +		if (drainer)
 +			rcu_assign_pointer(*drainer, current);
 +		raw_spin_unlock_irq(&gate->wait_lock);
@@ -1849,19 +2068,20 @@ index bcb313b1e..bbf791d4a 100644
  		rq_attach_root(rq, &def_root_domain);
  #ifdef CONFIG_NO_HZ_COMMON
 diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
-index a2842a6ce..0c1a915fc 100644
+index a2842a6ce..a888995ca 100644
 --- a/kernel/sched/fair.c
 +++ b/kernel/sched/fair.c
-@@ -20,6 +20,8 @@
+@@ -20,6 +20,9 @@
   *  Adaptive scheduling granularity, math enhancements by Peter Zijlstra
   *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
   */
++#include <linux/lock_pi_stats.h>
 +#include <linux/rwsem.h>
 +
  #include "sched.h"
  
  /*
-@@ -3136,6 +3138,145 @@ void reweight_task(struct task_struct *p, const struct load_weight *lw)
+@@ -3136,6 +3139,155 @@ void reweight_task(struct task_struct *p, const struct load_weight *lw)
  	load->inv_weight = lw->inv_weight;
  }
  
@@ -1894,6 +2114,10 @@ index a2842a6ce..0c1a915fc 100644
 +	lw.inv_weight = sched_prio_to_wmult[prio];
 +	if (p->se.load.weight == lw.weight)
 +		return false;
++	if (lw.weight > p->se.load.weight)
++		lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_REWEIGHT_UP);
++	else
++		lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_REWEIGHT_DOWN);
 +	reweight_task(p, &lw);
 +	/* Publish withdrawal only after the base weight is restored. */
 +	smp_store_release(&p->rwsem_boost_active, prio != p->static_prio - MAX_RT_PRIO);
@@ -1908,6 +2132,7 @@ index a2842a6ce..0c1a915fc 100644
 +	if (!p->rwsem_boost_nr || task_has_idle_policy(p))
 +		return;
 +	list_add_tail(&p->rwsem_boost_node, &rq->rwsem_boost_holders);
++	lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_ENQUEUE);
 +	rwsem_boost_reweight(p, true);
 +}
 +
@@ -1926,8 +2151,10 @@ index a2842a6ce..0c1a915fc 100644
 +	    task_has_idle_policy(p))
 +		return;
 +	if (p->rwsem_boost_nr) {
-+		if (list_empty(&p->rwsem_boost_node))
++		if (list_empty(&p->rwsem_boost_node)) {
 +			list_add_tail(&p->rwsem_boost_node, &rq->rwsem_boost_holders);
++			lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_ENQUEUE);
++		}
 +	} else if (!list_empty(&p->rwsem_boost_node)) {
 +		list_del_init(&p->rwsem_boost_node);
 +	}
@@ -1964,9 +2191,12 @@ index a2842a6ce..0c1a915fc 100644
 +	unsigned long flags;
 +
 +	/* The experimental opt-in contract is process-context, owner-only. */
-+	if (in_interrupt() || irqs_disabled() ||
-+	    p->rwsem_boost_nr == ARRAY_SIZE(p->rwsem_boost_held))
++	if (in_interrupt() || irqs_disabled())
 +		return;
++	if (p->rwsem_boost_nr == ARRAY_SIZE(p->rwsem_boost_held)) {
++		lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_SLOT_FULL);
++		return;
++	}
 +	local_irq_save(flags);
 +	p->rwsem_boost_held[p->rwsem_boost_nr++] = sem;
 +	local_irq_restore(flags);
@@ -2007,7 +2237,7 @@ index a2842a6ce..0c1a915fc 100644
  #ifdef CONFIG_FAIR_GROUP_SCHED
  #ifdef CONFIG_SMP
  /*
-@@ -5789,6 +5930,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+@@ -5789,6 +5941,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
  
  	assert_list_leaf_cfs_rq(rq);
  
@@ -2017,7 +2247,7 @@ index a2842a6ce..0c1a915fc 100644
  	hrtick_update(rq);
  }
  
-@@ -5807,6 +5951,9 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+@@ -5807,6 +5962,9 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
  	int idle_h_nr_running = task_has_idle_policy(p);
  	bool was_sched_idle = sched_idle_rq(rq);
  

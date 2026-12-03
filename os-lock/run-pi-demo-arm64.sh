@@ -141,6 +141,33 @@ static int run_mod(const char *name, const char *path, const char *mod,
 	return 0;
 }
 
+static void dump_stats(const char *path)
+{
+	char buf[1024];
+	int fd = open(path, O_RDONLY);
+	ssize_t n;
+
+	if (fd < 0)
+		return;
+	printf("=== %s ===\n", path);
+	while ((n = read(fd, buf, sizeof(buf))) > 0)
+		fwrite(buf, 1, (size_t)n, stdout);
+	close(fd);
+	printf("=== END %s ===\n", path);
+	fflush(stdout);
+}
+
+static void reset_stats(const char *path)
+{
+	int fd = open(path, O_WRONLY);
+
+	if (fd < 0)
+		return;
+	if (write(fd, "0\n", 2) < 0)
+		printf("STATS_RESET_WARN=%d\n", errno);
+	close(fd);
+}
+
 int main(void)
 {
 	int rc = 0;
@@ -154,6 +181,7 @@ int main(void)
 	printf("ARCH=aarch64\n");
 	print_sysfile("CPUS", "/sys/devices/system/cpu/online");
 	print_sysfile("CLOCK", "/sys/devices/system/clocksource/clocksource0/current_clocksource");
+	reset_stats("/proc/lock_pi_stats");
 
 	rc |= run_mod("mutex", "/mutex_pi_test.ko", "mutex_pi_test", "");
 	if (rc) goto out;
@@ -192,6 +220,7 @@ int main(void)
 			      "suite=7 readers=2 rounds=3 pi_mode=1 boost_mode=1");
 		if (rc) goto out;
 	}
+	dump_stats("/proc/lock_pi_stats");
 	printf("PI_DEMO_DONE\n");
 out:
 	printf("GUEST_EXIT=%d\n", rc);

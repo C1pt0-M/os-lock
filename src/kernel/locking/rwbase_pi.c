@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0
+#include <linux/lock_pi_stats.h>
 #include <linux/sched.h>
 #include <linux/sched/debug.h>
 #include <linux/sched/signal.h>
@@ -81,6 +82,7 @@ static __always_inline int
 __rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state,
 		       struct task_struct __rcu **drainer)
 {
+	bool drained = false;
 	int ret;
 
 	ret = rt_mutex_lock_nolockdep(gate, state);
@@ -100,6 +102,10 @@ __rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state,
 		}
 		if (signal_pending_state(state, current))
 			break;
+		if (!drained) {
+			lock_pi_stats_inc(LOCK_PI_STAT_RW_DRAIN);
+			drained = true;
+		}
 		if (drainer)
 			rcu_assign_pointer(*drainer, current);
 		raw_spin_unlock_irq(&gate->wait_lock);
