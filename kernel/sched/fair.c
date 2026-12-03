@@ -20,6 +20,7 @@
  *  Adaptive scheduling granularity, math enhancements by Peter Zijlstra
  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
  */
+#include <linux/lock_pi_stats.h>
 #include <linux/rwsem.h>
 
 #include "sched.h"
@@ -3167,6 +3168,10 @@ static bool rwsem_boost_reweight(struct task_struct *p, bool sample)
 	lw.inv_weight = sched_prio_to_wmult[prio];
 	if (p->se.load.weight == lw.weight)
 		return false;
+	if (lw.weight > p->se.load.weight)
+		lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_REWEIGHT_UP);
+	else
+		lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_REWEIGHT_DOWN);
 	reweight_task(p, &lw);
 	/* Publish withdrawal only after the base weight is restored. */
 	smp_store_release(&p->rwsem_boost_active, prio != p->static_prio - MAX_RT_PRIO);
@@ -3181,6 +3186,7 @@ static void rwsem_boost_enqueue(struct rq *rq, struct task_struct *p)
 	if (!p->rwsem_boost_nr || task_has_idle_policy(p))
 		return;
 	list_add_tail(&p->rwsem_boost_node, &rq->rwsem_boost_holders);
+	lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_ENQUEUE);
 	rwsem_boost_reweight(p, true);
 }
 
@@ -3199,8 +3205,10 @@ static void rwsem_boost_track_current(struct rq *rq, struct task_struct *p)
 	    task_has_idle_policy(p))
 		return;
 	if (p->rwsem_boost_nr) {
-		if (list_empty(&p->rwsem_boost_node))
+		if (list_empty(&p->rwsem_boost_node)) {
 			list_add_tail(&p->rwsem_boost_node, &rq->rwsem_boost_holders);
+			lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_ENQUEUE);
+		}
 	} else if (!list_empty(&p->rwsem_boost_node)) {
 		list_del_init(&p->rwsem_boost_node);
 	}
@@ -3237,9 +3245,12 @@ void rwsem_boost_read_acquired(struct rw_semaphore *sem)
 	unsigned long flags;
 
 	/* The experimental opt-in contract is process-context, owner-only. */
-	if (in_interrupt() || irqs_disabled() ||
-	    p->rwsem_boost_nr == ARRAY_SIZE(p->rwsem_boost_held))
+	if (in_interrupt() || irqs_disabled())
 		return;
+	if (p->rwsem_boost_nr == ARRAY_SIZE(p->rwsem_boost_held)) {
+		lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_SLOT_FULL);
+		return;
+	}
 	local_irq_save(flags);
 	p->rwsem_boost_held[p->rwsem_boost_nr++] = sem;
 	local_irq_restore(flags);

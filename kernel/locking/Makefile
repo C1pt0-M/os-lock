@@ -38,3 +38,4 @@ obj-y += rwbase_pi.o
 endif
 
 obj-$(CONFIG_RWLOCK_PI) += rwlock_pi.o
+obj-$(CONFIG_LOCK_PI_STATS) += lock_pi_stats.o

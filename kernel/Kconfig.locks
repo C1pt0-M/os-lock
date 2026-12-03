@@ -269,6 +269,17 @@ config RWLOCK_PI
 	  Without this option the type and six operations map to native rwlock_t;
 	  callers must also obey native non-sleeping critical-section rules.
 
+config LOCK_PI_STATS
+	bool "Runtime statistics for opt-in PI locks (/proc/lock_pi_stats)"
+	default n
+	depends on PROC_FS && (MUTEX_PI || RWSEM_PI || RWLOCK_PI)
+	help
+	  Expose lightweight runtime counters for PI priority boosting,
+	  multi-hop chain propagation, rwbase drain waits, and rwsem
+	  scheduler boost via /proc/lock_pi_stats (write "0" to reset).
+	  Counters are updated only on slow/boost paths and do not change
+	  lock object sizes.
+
 config RWSEM_SPIN_ON_OWNER
        def_bool y
        depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW

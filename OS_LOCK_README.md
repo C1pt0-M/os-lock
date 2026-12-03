@@ -88,7 +88,7 @@ fi
 # 可加 --out /tmp/lock-demo-output（目录须不存在）；默认用独立临时目录
 ```
 
-新打包的客体逐个运行 Mutex/rwsem/rwlock 功能、原生/PI 反转对照及六种三锁排列（4 vCPU 下 12 条链）；若开启了 `CONFIG_RWSEM_PI_SCHED_BOOST=y`，脚本还会自动编译 `/rwsem-test-dl` 并追加运行 7 组 Boost C 回归与 DRAIN 对照。成功时输出 `DEMO_PASS,...`、12 条 `RLP_CHAIN,...,PASS`、`GUEST_EXIT=0` 及 `PI DEMO PASS`。`serial.log` 与镜像哈希留在脚本打印的输出目录。
+新打包的客体逐个运行 Mutex/rwsem/rwlock 功能、原生/PI 反转对照及六种三锁排列（4 vCPU 下 12 条链）；若开启了 `CONFIG_RWSEM_PI_SCHED_BOOST=y`，脚本还会自动编译 `/rwsem-test-dl` 并追加运行 7 组 Boost C 回归与 DRAIN 对照；若开启了 `CONFIG_LOCK_PI_STATS=y`（默认关闭，不影响锁大小与快路径），脚本还会在开头清零并在结尾打印 `/proc/lock_pi_stats` 全局统计。成功时输出 `DEMO_PASS,...`、12 条 `RLP_CHAIN,...,PASS`、`GUEST_EXIT=0` 及 `PI DEMO PASS`。`serial.log` 与镜像哈希留在脚本打印的输出目录。
 
 ### ARM64 交叉编译与 QEMU 弱序架构验证
 

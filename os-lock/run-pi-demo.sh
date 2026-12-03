@@ -92,6 +92,9 @@ mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 echo "CPUS=$(cat /sys/devices/system/cpu/online)"
 echo "CLOCK=$(cat /sys/devices/system/clocksource/clocksource0/current_clocksource)"
+if [ -w /proc/lock_pi_stats ]; then
+    echo 0 > /proc/lock_pi_stats
+fi
 run() {
     name=$1 module=$2; shift 2
     insmod "/$module.ko" "$@"
@@ -114,6 +117,11 @@ if [ -x /rwsem-test-dl ]; then
     run boost-migrate rwsem_pi_test suite=8 rounds=3 pi_mode=1 boost_mode=1
     run boost-drain-a rwsem_pi_test suite=7 readers=2 rounds=3 pi_mode=1 boost_mode=0
     run boost-drain-c rwsem_pi_test suite=7 readers=2 rounds=3 pi_mode=1 boost_mode=1
+fi
+if [ -r /proc/lock_pi_stats ]; then
+    echo "=== /proc/lock_pi_stats ==="
+    cat /proc/lock_pi_stats
+    echo "=== END /proc/lock_pi_stats ==="
 fi
 echo PI_DEMO_DONE
 INIT
