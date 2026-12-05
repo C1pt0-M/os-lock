@@ -109,10 +109,12 @@ for pi in 0 1; do
 done
 run rwlock rwlock_pi_test suite=0 kind=1
 run three-lock-chain rwlock_pi_test suite=1 kind=1
+run three-lock-chain-cancel rwlock_pi_test suite=8 kind=1
 if [ -x /rwsem-test-dl ]; then
     run boost-functional rwsem_pi_test suite=6
     run boost-deadline rwsem_pi_test suite=12
     run boost-slots rwsem_pi_test suite=13
+    run boost-fifo-boundary rwsem_pi_test suite=14
     run boost-dense16 rwsem_pi_test suite=11 readers=16 pi_mode=1 boost_mode=1
     run boost-migrate rwsem_pi_test suite=8 rounds=3 pi_mode=1 boost_mode=1
     run boost-drain-a rwsem_pi_test suite=7 readers=2 rounds=3 pi_mode=1 boost_mode=0
@@ -168,25 +170,32 @@ need '^CPUS=0-3(\[|$)'
 need '^CLOCK=kvm-clock(\[|$)'
 grep -q 'reboot: Power down' "$log" || fail "No clean shutdown: $log"
 if grep -qx PI_DEMO_DONE "$check"; then
-    for name in mutex rwsem rwsem-inversion-{0,1} rwlock-inversion-{0,1} rwlock three-lock-chain; do
+    for name in mutex rwsem rwsem-inversion-{0,1} rwlock-inversion-{0,1} rwlock three-lock-chain three-lock-chain-cancel; do
         need "^DEMO_PASS,$name\$"
     done
     need 'MPT_RESULT,.*,(mutex_init_pi|DEFINE_MUTEX_PI),.*,PASS$'
     need 'RWT_PI_GATE,.*PASS$'
     need 'RLP_SUITE,0,PASS$'
     need 'RLP_SUITE,1,PASS$'
+    need 'RLP_SUITE,8,PASS$'
     for permutation in {0..5}; do
         for placement in 0 1; do
             [[ $(grep -Ec "RLP_CHAIN,$permutation,$placement,.*PASS\$" "$check") == 1 ]] || fail "Missing or repeated chain: $permutation/$placement"
         done
     done
+    for order in 0 1; do
+        for placement in 0 1; do
+            [[ $(grep -Ec "RLP_CHAIN_CANCEL,$order,$placement,.*PASS\$" "$check") == 1 ]] || fail "Missing or repeated chain cancel: $order/$placement"
+        done
+    done
     if [[ ${boost:-false} == true ]]; then
-        for name in boost-functional boost-deadline boost-slots boost-dense16 boost-migrate boost-drain-a boost-drain-c; do
+        for name in boost-functional boost-deadline boost-slots boost-fifo-boundary boost-dense16 boost-migrate boost-drain-a boost-drain-c; do
             need "^DEMO_PASS,$name\$"
         done
-        printf 'PI DEMO PASS (three locks + Boost C; 12/12 chains)\n'
+        need 'RWT_BOOST_FIFO_BOUNDARY,.*PASS$'
+        printf 'PI DEMO PASS (three locks + Boost C; 12/12 chains + 4/4 cancel)\n'
     else
-        printf 'PI DEMO PASS (three locks; 12/12 chains)\n'
+        printf 'PI DEMO PASS (three locks; 12/12 chains + 4/4 cancel)\n'
     fi
 elif [[ ! -v build ]]; then
     need 'Linux version 5\.10\.274-final-111[[:space:]]'

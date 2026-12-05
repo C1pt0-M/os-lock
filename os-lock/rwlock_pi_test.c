@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/ktime.h>
 #include <linux/sched/cputime.h>
+#include <linux/sched/signal.h>
 #include <linux/sched/task.h>
 #include <linux/fs.h>
 #include <linux/mm_types.h>
@@ -189,16 +190,21 @@ static int spawn(struct worker *w, int cpu)
 	return -ETIMEDOUT;
 }
 #ifdef CONFIG_RWLOCK_PI
-static bool wait_blocked(struct task_struct *task)
+static bool wait_blocked_state(struct task_struct *task, long state)
 {
 	unsigned long until = jiffies + 2 * HZ;
 	do {
-		if (READ_ONCE(task->state) == TASK_UNINTERRUPTIBLE &&
+		if (READ_ONCE(task->state) == state &&
 		    !smp_load_acquire(&task->on_cpu))
 			return true;
 		usleep_range(100, 200);
 	} while (time_before(jiffies, until));
 	return false;
+}
+
+static bool wait_blocked(struct task_struct *task)
+{
+	return wait_blocked_state(task, TASK_UNINTERRUPTIBLE);
 }
 
 #endif
@@ -694,12 +700,28 @@ static void chain_drop(struct chain *s, int type)
 	else
 		pi_write_unlock(&s->rw);
 }
+static int chain_take_killable(struct chain *s, int type)
+{
+	if (type == 0)
+		return mutex_lock_killable(&s->mutex);
+	if (type == 1)
+		return down_write_killable(&s->sem);
+	return -EOPNOTSUPP;
+}
+static struct rt_mutex *chain_rtm(struct chain *s, int type)
+{
+	if (type == 0)
+		return &s->mutex.pi_lock;
+	if (type == 1)
+		return &s->sem.pi.gate;
+	return &s->rw.gate;
+}
 struct chain_peer {
 	struct chain *s;
 	struct task_struct *task;
 	struct completion ready, done;
-	int level, cpu, base, boost, after_inner, after_outer;
-	bool skip_ready;
+	int level, cpu, base, boost, after_inner, after_outer, ret;
+	bool skip_ready, killable;
 };
 static int chain_fn(void *arg)
 {
@@ -709,12 +731,23 @@ static int chain_fn(void *arg)
 		sched_set_fifo(current);
 	else
 		sched_set_fifo_low(current);
+	if (p->killable)
+		allow_signal(SIGKILL);
 	p->base = READ_ONCE(current->prio);
 	if (own < 2)
 		chain_take(p->s, p->s->order[own + 1]);
 	if (!p->skip_ready)
 		complete(&p->ready);
-	chain_take(p->s, p->s->order[own]);
+	if (p->killable) {
+		p->ret = chain_take_killable(p->s, p->s->order[own]);
+		if (p->ret) {
+			p->after_outer = READ_ONCE(current->prio);
+			complete(&p->done);
+			return 0;
+		}
+	} else {
+		chain_take(p->s, p->s->order[own]);
+	}
 	p->boost = READ_ONCE(current->prio);
 	chain_drop(p->s, p->s->order[own]);
 	p->after_inner = READ_ONCE(current->prio);
@@ -806,10 +839,141 @@ static int chains(void)
 		}
 	return 0;
 }
+static int chain_cancel(void)
+{
+	/*
+	 * Two 3-lock heterogeneous orders with a killable top lock:
+	 *   0: H --(mutex_lock_killable)--> L2 --(pi_write_lock)--> L1 --(down_write)--> root
+	 *   1: H --(down_write_killable)--> L2 --(pi_write_lock)--> L1 --(mutex_lock)--> root
+	 */
+	const int orders[2][3] = { { 1, 2, 0 }, { 0, 2, 1 } };
+	int n, placement;
+
+	for (n = 0; n < 2; n++)
+		for (placement = 0; placement < 2; placement++) {
+			struct chain s;
+			struct chain_peer p[3] = {};
+			struct rt_mutex *top;
+			int first = cpumask_first(cpu_online_mask);
+			int next_cpu = first;
+			int i, base, mid_l1 = -1, boost, after_cancel = -1;
+			int after_drop, l1_boost = -1, l2_boost = -1;
+			int l1_cancel = -1, l2_cancel = -1;
+			int started = 0, ret = 0, online = num_online_cpus();
+			bool ok = true, rw_free = false, h_waited = false;
+			static struct lock_class_key keys[2][3];
+
+			__mutex_init_pi(&s.mutex, "rlp_cc_mutex", &keys[n][0]);
+			__init_rwsem_pi(&s.sem, "rlp_cc_sem", &keys[n][1]);
+			__rwlock_init_pi(&s.rw, "rlp_cc_rw", &keys[n][2]);
+			memcpy(s.order, orders[n], sizeof(s.order));
+			top = chain_rtm(&s, s.order[2]);
+			base = READ_ONCE(current->prio);
+			chain_take(&s, s.order[0]);
+			for (i = 0; i < 3; i++) {
+				p[i].s = &s;
+				p[i].level = i;
+				p[i].killable = (i == 2);
+				if (placement && online > 1) {
+					next_cpu = cpumask_next(next_cpu,
+								cpu_online_mask);
+					if (next_cpu >= nr_cpu_ids)
+						next_cpu = cpumask_next(first,
+									cpu_online_mask);
+					p[i].cpu = next_cpu;
+				} else {
+					p[i].cpu = first;
+				}
+				init_completion(&p[i].ready);
+				init_completion(&p[i].done);
+				p[i].task = kthread_create(chain_fn, &p[i],
+							   "rlp_cc/%d", i);
+				if (IS_ERR(p[i].task)) {
+					ret = PTR_ERR(p[i].task);
+					break;
+				}
+				get_task_struct(p[i].task);
+				kthread_bind(p[i].task, p[i].cpu);
+				started++;
+				wake_up_process(p[i].task);
+				if (!wait_for_completion_timeout(&p[i].ready, 2 * HZ) ||
+				    !wait_blocked_state(p[i].task,
+							i == 2 ? TASK_KILLABLE :
+								 TASK_UNINTERRUPTIBLE)) {
+					ret = -ETIMEDOUT;
+					break;
+				}
+				if (i == 0)
+					mid_l1 = READ_ONCE(current->prio);
+			}
+			boost = READ_ONCE(current->prio);
+			if (!ret) {
+				l1_boost = READ_ONCE(p[0].task->prio);
+				l2_boost = READ_ONCE(p[1].task->prio);
+				ok &= mid_l1 == 98 && boost == 49 &&
+				      l1_boost == 49 && l2_boost == 49 &&
+				      READ_ONCE(p[2].task->pi_blocked_on) != NULL &&
+				      READ_ONCE(p[1].task->pi_top_task) == p[2].task &&
+				      !completion_done(&p[2].done);
+				if (!send_sig(SIGKILL, p[2].task, 1) &&
+				    wait_for_completion_timeout(&p[2].done, 2 * HZ) != 0)
+					h_waited = true;
+				ok &= h_waited && p[2].ret == -EINTR;
+				after_cancel = READ_ONCE(current->prio);
+				l1_cancel = READ_ONCE(p[0].task->prio);
+				l2_cancel = READ_ONCE(p[1].task->prio);
+				ok &= after_cancel == 98 &&
+				      l1_cancel == 98 && l2_cancel == 98 &&
+				      !READ_ONCE(p[2].task->pi_blocked_on) &&
+				      !READ_ONCE(p[1].task->pi_top_task) &&
+				      RB_EMPTY_ROOT(&p[1].task->pi_waiters.rb_root) &&
+				      RB_EMPTY_ROOT(&top->waiters.rb_root) &&
+				      rb_first_cached(&top->waiters) == NULL &&
+				      ((unsigned long)READ_ONCE(top->owner) &
+				       RT_MUTEX_HAS_WAITERS) == 0;
+			} else if (started == 3 && !completion_done(&p[2].done)) {
+				send_sig(SIGKILL, p[2].task, 1);
+			}
+			chain_drop(&s, s.order[0]);
+			after_drop = READ_ONCE(current->prio);
+			for (i = 0; i < started; i++) {
+				if (!(i == 2 && h_waited))
+					ok &= wait_for_completion_timeout(&p[i].done, 2 * HZ) != 0;
+				kthread_stop(p[i].task);
+				put_task_struct(p[i].task);
+			}
+			if (!ret) {
+				rw_free = pi_write_trylock(&s.rw) != 0;
+				if (rw_free)
+					pi_write_unlock(&s.rw);
+				ok &= after_drop == base &&
+				      p[0].boost == 98 && p[1].boost == 98 &&
+				      p[0].after_outer == p[0].base &&
+				      p[1].after_outer == p[1].base &&
+				      p[2].after_outer == p[2].base &&
+				      !mutex_is_locked(&s.mutex) &&
+				      !rwsem_is_locked(&s.sem) && rw_free;
+			}
+			mutex_destroy(&s.mutex);
+			pr_info("RLP_CHAIN_CANCEL,%d,%d,root=%d/%d/%d/%d/%d,L1=%d/%d/%d/%d,L2=%d/%d/%d/%d,H_ret=%d,%s\n",
+				n, placement, base, mid_l1, boost, after_cancel,
+				after_drop, p[0].base, l1_boost, l1_cancel,
+				p[0].after_outer, p[1].base, l2_boost, l2_cancel,
+				p[1].after_outer, p[2].ret,
+				(!ret && ok) ? "PASS" : "FAIL");
+			if (ret || !ok)
+				return ret ? ret : -EINVAL;
+		}
+	return 0;
+}
 #else
 static int chains(void)
 {
 	return check("chain_config_skipped", true);
+}
+static int chain_cancel(void)
+{
+	return check("chain_cancel_config_skipped", true);
 }
 #endif
 
@@ -1051,6 +1215,9 @@ static int __init test_init(void)
 		ret = reliability();
 		break;
 #endif
+	case 8:
+		ret = chain_cancel();
+		break;
 	default:
 		ret = -EINVAL;
 	}

@@ -1523,6 +1523,67 @@ out:
 	return result("boost_slots_four_of_five", ok);
 }
 
+static int check_boost_fifo_boundary(int cpu)
+{
+	static struct rw_semaphore sem;
+	struct peer r = { .sem = &sem, .work_ns = 4000000 };
+	struct peer m = { .state = TASK_UNINTERRUPTIBLE, .medium = true };
+	struct peer w = { .sem = &sem, .state = TASK_KILLABLE, .fifo = true };
+	int first = task_cpu(current), boosted_prio = -1;
+	unsigned long boosted_weight = 0;
+	u64 go = 0;
+	bool ok = false;
+
+	if (cpu == first)
+		return -EOPNOTSUPP;
+	init_rwsem_pi_boost(&sem);
+	if (start_worker(&r, cpu, boost_reader) ||
+	    !wait_for_completion_timeout(&r.started, WAIT_TIME))
+		goto out;
+	if (start_peer(&m, cpu) ||
+	    !wait_for_completion_timeout(&m.started, WAIT_TIME))
+		goto out;
+	if (start_worker(&w, first, boost_waiter) || !blocked_on_sem(&w) ||
+	    atomic_read(&sem.pi.readers) != 1 ||
+	    rcu_access_pointer(sem.pi.drainer) != w.task ||
+	    !boost_weight(&r, 88761))
+		goto out;
+	boosted_prio = READ_ONCE(r.task->prio);
+	boosted_weight = READ_ONCE(r.task->se.load.weight);
+	if (boosted_prio < 100 || READ_ONCE(r.task->policy) != SCHED_NORMAL ||
+	    m.prio >= 100 || w.prio >= m.prio)
+		goto out;
+	go = ktime_get_ns();
+	complete(&m.release);
+	complete(&r.release);
+	if (!wait_for_completion_timeout(&m.finished, WAIT_TIME) ||
+	    !wait_for_completion_timeout(&r.finished, WAIT_TIME) ||
+	    !wait_for_completion_timeout(&w.finished, WAIT_TIME))
+		goto out;
+	ok = !w.ret &&
+	     m.request_ns >= go &&
+	     m.release_ns > m.request_ns &&
+	     m.release_ns - m.request_ns >= 12000000 &&
+	     r.release_ns >= m.release_ns &&
+	     w.acquire_ns >= r.release_ns &&
+	     w.acquire_ns - go >= 12000000;
+out:
+	if (!ok && w.task && !completion_done(&w.finished))
+		send_sig(SIGKILL, w.task, 1);
+	stop_peer(&m);
+	stop_peer(&r);
+	stop_peer(&w);
+	ok &= r.base_weight == r.final_weight &&
+	      !rwsem_is_locked(&sem) && !rcu_access_pointer(sem.pi.drainer);
+	pr_info("RWT_BOOST_FIFO_BOUNDARY,%d,%d,%d,%lu,%lu,%llu,%llu,%llu,%s\n",
+		cpu, boosted_prio, m.prio, boosted_weight, r.final_weight,
+		m.release_ns > m.request_ns ? m.release_ns - m.request_ns : 0,
+		go && r.release_ns > go ? r.release_ns - go : 0,
+		go && w.acquire_ns > go ? w.acquire_ns - go : 0,
+		ok ? "PASS" : "FAIL");
+	return result("boost_fifo_boundary", ok);
+}
+
 #endif
 
 static int __init rwsem_pi_test_init(void)
@@ -1635,6 +1696,9 @@ static int __init rwsem_pi_test_init(void)
 		goto restore;
 	case 13:
 		err = check_boost_slots(cpu);
+		goto restore;
+	case 14:
+		err = check_boost_fifo_boundary(cpu);
 		goto restore;
 #endif
 	default:
