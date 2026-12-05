@@ -201,6 +201,8 @@ int main(void)
 	if (rc) goto out;
 	rc |= run_mod("three-lock-chain-cancel", "/rwlock_pi_test.ko", "rwlock_pi_test", "suite=8 kind=1");
 	if (rc) goto out;
+	rc |= run_mod("three-lock-multi-cancel", "/rwlock_pi_test.ko", "rwlock_pi_test", "suite=9 kind=1");
+	if (rc) goto out;
 
 	if (access("/rwsem-test-dl", X_OK) == 0) {
 		rc |= run_mod("boost-functional", "/rwsem_pi_test.ko", "rwsem_pi_test", "suite=6");
@@ -279,7 +281,7 @@ need '^GUEST_EXIT=0(\[|$)'
 need '^PI_DEMO_DONE(\[|$)'
 grep -q 'reboot: Power down' "$log" || fail "No clean shutdown: $log"
 
-for name in mutex rwsem rwsem-inversion-{0,1} rwlock-inversion-{0,1} rwlock three-lock-chain three-lock-chain-cancel; do
+for name in mutex rwsem rwsem-inversion-{0,1} rwlock-inversion-{0,1} rwlock three-lock-chain three-lock-chain-cancel three-lock-multi-cancel; do
     need "^DEMO_PASS,$name(\[|$)"
 done
 need 'MPT_RESULT,.*,(mutex_init_pi|DEFINE_MUTEX_PI),.*,PASS$'
@@ -287,6 +289,8 @@ need 'RWT_PI_GATE,.*PASS$'
 need 'RLP_SUITE,0,PASS$'
 need 'RLP_SUITE,1,PASS$'
 need 'RLP_SUITE,8,PASS$'
+need 'RLP_SUITE,9,PASS$'
+[[ $(grep -c 'RLP_CHAIN_MULTI_CANCEL,' "$log") == 4 ]] || fail 'Expected four multi-cancel records'
 for permutation in {0..5}; do
     for placement in 0 1; do
         [[ $(grep -Ec "RLP_CHAIN,$permutation,$placement,.*PASS\$" "$log") == 1 ]] || fail "Missing or repeated chain: $permutation/$placement"
@@ -295,6 +299,7 @@ done
 for order in 0 1; do
     for placement in 0 1; do
         [[ $(grep -Ec "RLP_CHAIN_CANCEL,$order,$placement,.*PASS\$" "$log") == 1 ]] || fail "Missing or repeated chain cancel: $order/$placement"
+        [[ $(grep -Ec "RLP_CHAIN_MULTI_CANCEL,$order,$placement,.*,PASS\$" "$log") == 1 ]] || fail "Missing or repeated multi-cancel: $order/$placement"
     done
 done
 if $boost; then
@@ -302,8 +307,8 @@ if $boost; then
         need "^DEMO_PASS,$name(\[|$)"
     done
     need 'RWT_BOOST_FIFO_BOUNDARY,.*PASS$'
-    printf 'ARM64 PI DEMO PASS (three locks + Boost C; 12/12 chains + 4/4 cancel)\n'
+    printf 'ARM64 PI DEMO PASS (three locks + Boost C; 12/12 chains + 4/4 cancel + 4/4 multi-cancel)\n'
 else
-    printf 'ARM64 PI DEMO PASS (three locks; 12/12 chains + 4/4 cancel)\n'
+    printf 'ARM64 PI DEMO PASS (three locks; 12/12 chains + 4/4 cancel + 4/4 multi-cancel)\n'
 fi
 printf 'Serial log: %s\n' "$log"

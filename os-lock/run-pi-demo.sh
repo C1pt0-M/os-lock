@@ -110,6 +110,7 @@ done
 run rwlock rwlock_pi_test suite=0 kind=1
 run three-lock-chain rwlock_pi_test suite=1 kind=1
 run three-lock-chain-cancel rwlock_pi_test suite=8 kind=1
+run three-lock-multi-cancel rwlock_pi_test suite=9 kind=1
 if [ -x /rwsem-test-dl ]; then
     run boost-functional rwsem_pi_test suite=6
     run boost-deadline rwsem_pi_test suite=12
@@ -170,7 +171,7 @@ need '^CPUS=0-3(\[|$)'
 need '^CLOCK=kvm-clock(\[|$)'
 grep -q 'reboot: Power down' "$log" || fail "No clean shutdown: $log"
 if grep -qx PI_DEMO_DONE "$check"; then
-    for name in mutex rwsem rwsem-inversion-{0,1} rwlock-inversion-{0,1} rwlock three-lock-chain three-lock-chain-cancel; do
+    for name in mutex rwsem rwsem-inversion-{0,1} rwlock-inversion-{0,1} rwlock three-lock-chain three-lock-chain-cancel three-lock-multi-cancel; do
         need "^DEMO_PASS,$name\$"
     done
     need 'MPT_RESULT,.*,(mutex_init_pi|DEFINE_MUTEX_PI),.*,PASS$'
@@ -178,6 +179,8 @@ if grep -qx PI_DEMO_DONE "$check"; then
     need 'RLP_SUITE,0,PASS$'
     need 'RLP_SUITE,1,PASS$'
     need 'RLP_SUITE,8,PASS$'
+    need 'RLP_SUITE,9,PASS$'
+    [[ $(grep -c 'RLP_CHAIN_MULTI_CANCEL,' "$check") == 4 ]] || fail 'Expected four multi-cancel records'
     for permutation in {0..5}; do
         for placement in 0 1; do
             [[ $(grep -Ec "RLP_CHAIN,$permutation,$placement,.*PASS\$" "$check") == 1 ]] || fail "Missing or repeated chain: $permutation/$placement"
@@ -186,6 +189,7 @@ if grep -qx PI_DEMO_DONE "$check"; then
     for order in 0 1; do
         for placement in 0 1; do
             [[ $(grep -Ec "RLP_CHAIN_CANCEL,$order,$placement,.*PASS\$" "$check") == 1 ]] || fail "Missing or repeated chain cancel: $order/$placement"
+            [[ $(grep -Ec "RLP_CHAIN_MULTI_CANCEL,$order,$placement,.*,PASS\$" "$check") == 1 ]] || fail "Missing or repeated multi-cancel: $order/$placement"
         done
     done
     if [[ ${boost:-false} == true ]]; then
@@ -193,9 +197,9 @@ if grep -qx PI_DEMO_DONE "$check"; then
             need "^DEMO_PASS,$name\$"
         done
         need 'RWT_BOOST_FIFO_BOUNDARY,.*PASS$'
-        printf 'PI DEMO PASS (three locks + Boost C; 12/12 chains + 4/4 cancel)\n'
+        printf 'PI DEMO PASS (three locks + Boost C; 12/12 chains + 4/4 cancel + 4/4 multi-cancel)\n'
     else
-        printf 'PI DEMO PASS (three locks; 12/12 chains + 4/4 cancel)\n'
+        printf 'PI DEMO PASS (three locks; 12/12 chains + 4/4 cancel + 4/4 multi-cancel)\n'
     fi
 elif [[ ! -v build ]]; then
     need 'Linux version 5\.10\.274-final-111[[:space:]]'
