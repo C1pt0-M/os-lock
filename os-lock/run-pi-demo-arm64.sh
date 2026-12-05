@@ -199,6 +199,8 @@ int main(void)
 	if (rc) goto out;
 	rc |= run_mod("three-lock-chain", "/rwlock_pi_test.ko", "rwlock_pi_test", "suite=1 kind=1");
 	if (rc) goto out;
+	rc |= run_mod("three-lock-chain-cancel", "/rwlock_pi_test.ko", "rwlock_pi_test", "suite=8 kind=1");
+	if (rc) goto out;
 
 	if (access("/rwsem-test-dl", X_OK) == 0) {
 		rc |= run_mod("boost-functional", "/rwsem_pi_test.ko", "rwsem_pi_test", "suite=6");
@@ -206,6 +208,8 @@ int main(void)
 		rc |= run_mod("boost-deadline", "/rwsem_pi_test.ko", "rwsem_pi_test", "suite=12");
 		if (rc) goto out;
 		rc |= run_mod("boost-slots", "/rwsem_pi_test.ko", "rwsem_pi_test", "suite=13");
+		if (rc) goto out;
+		rc |= run_mod("boost-fifo-boundary", "/rwsem_pi_test.ko", "rwsem_pi_test", "suite=14");
 		if (rc) goto out;
 		rc |= run_mod("boost-dense16", "/rwsem_pi_test.ko", "rwsem_pi_test",
 			      "suite=11 readers=16 pi_mode=1 boost_mode=1");
@@ -275,24 +279,31 @@ need '^GUEST_EXIT=0(\[|$)'
 need '^PI_DEMO_DONE(\[|$)'
 grep -q 'reboot: Power down' "$log" || fail "No clean shutdown: $log"
 
-for name in mutex rwsem rwsem-inversion-{0,1} rwlock-inversion-{0,1} rwlock three-lock-chain; do
+for name in mutex rwsem rwsem-inversion-{0,1} rwlock-inversion-{0,1} rwlock three-lock-chain three-lock-chain-cancel; do
     need "^DEMO_PASS,$name(\[|$)"
 done
 need 'MPT_RESULT,.*,(mutex_init_pi|DEFINE_MUTEX_PI),.*,PASS$'
 need 'RWT_PI_GATE,.*PASS$'
 need 'RLP_SUITE,0,PASS$'
 need 'RLP_SUITE,1,PASS$'
+need 'RLP_SUITE,8,PASS$'
 for permutation in {0..5}; do
     for placement in 0 1; do
         [[ $(grep -Ec "RLP_CHAIN,$permutation,$placement,.*PASS\$" "$log") == 1 ]] || fail "Missing or repeated chain: $permutation/$placement"
     done
 done
+for order in 0 1; do
+    for placement in 0 1; do
+        [[ $(grep -Ec "RLP_CHAIN_CANCEL,$order,$placement,.*PASS\$" "$log") == 1 ]] || fail "Missing or repeated chain cancel: $order/$placement"
+    done
+done
 if $boost; then
-    for name in boost-functional boost-deadline boost-slots boost-dense16 boost-migrate boost-drain-a boost-drain-c; do
+    for name in boost-functional boost-deadline boost-slots boost-fifo-boundary boost-dense16 boost-migrate boost-drain-a boost-drain-c; do
         need "^DEMO_PASS,$name(\[|$)"
     done
-    printf 'ARM64 PI DEMO PASS (three locks + Boost C; 12/12 chains)\n'
+    need 'RWT_BOOST_FIFO_BOUNDARY,.*PASS$'
+    printf 'ARM64 PI DEMO PASS (three locks + Boost C; 12/12 chains + 4/4 cancel)\n'
 else
-    printf 'ARM64 PI DEMO PASS (three locks; 12/12 chains)\n'
+    printf 'ARM64 PI DEMO PASS (three locks; 12/12 chains + 4/4 cancel)\n'
 fi
 printf 'Serial log: %s\n' "$log"
