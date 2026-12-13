@@ -90,7 +90,7 @@ fi
 # 可加 --out /tmp/lock-demo-output（目录须不存在）；默认用独立临时目录
 ```
 
-新打包的客体逐个运行 Mutex/rwsem/rwlock 功能、原生/PI 反转对照及六种三锁排列（4 vCPU 下 12 条链）；若开启了 `CONFIG_RWSEM_PI_SCHED_BOOST=y`，脚本还会自动编译 `/rwsem-test-dl` 并追加运行 7 组 Boost C 回归与 DRAIN 对照；若开启了 `CONFIG_LOCK_PI_STATS=y`（默认关闭，不影响锁大小与快路径），脚本还会在开头清零并在结尾打印 `/proc/lock_pi_stats` 全局统计。成功时输出 `DEMO_PASS,...`、12 条 `RLP_CHAIN,...,PASS`、`GUEST_EXIT=0` 及 `PI DEMO PASS`。`serial.log` 与镜像哈希留在脚本打印的输出目录。
+新打包的客体逐个运行 Mutex/rwsem/rwlock 功能、原生/PI 反转对照、六种三锁排列（4 vCPU 下 12 条链）、异构三锁链单 waiter 取消（4 组）及多 waiter 取消（4 组）；若开启了 `CONFIG_RWSEM_PI_SCHED_BOOST=y`，脚本还会自动编译 `/rwsem-test-dl` 并追加运行 8 组 Boost C 回归与 DRAIN 对照（含 `SCHED_FIFO` 负向边界 `suite=14`）；若开启了 `CONFIG_LOCK_PI_STATS=y`（默认关闭，不影响锁大小与快路径），脚本还会在开头清零并在结尾打印 `/proc/lock_pi_stats` 全局统计。成功时输出 `DEMO_PASS,...`、12 条 `RLP_CHAIN,...,PASS`、4 条 `RLP_CHAIN_CANCEL,...,PASS`、4 条 `RLP_CHAIN_MULTI_CANCEL,...,PASS`、`GUEST_EXIT=0` 及 `PI DEMO PASS`。`serial.log` 与镜像哈希留在脚本打印的输出目录。
 
 检查真正的 x86 UP 配置时，在独立构建目录按上例配置，并在 `olddefconfig` 前额外执行 `scripts/config --file "$build/.config" -d SMP -e PREEMPT`。同一脚本会编译全部三个模块并使用 1 个 vCPU，链测试的两种布局此时都在同一 CPU 上运行。
 
@@ -112,7 +112,7 @@ make O="$build_arm64" ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- LOCALVERSION= 
 ./os-lock/run-pi-demo-arm64.sh "$build_arm64"
 ```
 
-在 4 核 Cortex-A53 多线程 TCG（`-accel tcg,thread=multi`）下运行完整三锁功能、反转对照、12/12 跨锁 PI 链及 7 组 Boost C 回归，结束打印 `ARM64 PI DEMO PASS (three locks + Boost C; 12/12 chains)`。反汇编验证 `rwbase_pi_write_release` 在 ARM64 上生成 LSE `ldaddal` 与 LL/SC `stlxr + dmb ish` 全序屏障。
+在 4 核 Cortex-A53 多线程 TCG（`-accel tcg,thread=multi`）下运行完整三锁功能、反转对照、12/12 跨锁 PI 链、4/4 单 waiter 取消、4/4 多 waiter 取消及 8 组 Boost C 回归（含 `SCHED_FIFO` 边界），结束打印 `ARM64 PI DEMO PASS (three locks + Boost C; 12/12 chains + 4/4 cancel + 4/4 multi-cancel)`。反汇编验证 `rwbase_pi_write_release` 在 ARM64 上生成 LSE `ldaddal` 与 LL/SC `stlxr + dmb ish` 全序屏障。
 
 已有交付归档时可跳过编译：
 
