@@ -195,8 +195,13 @@ static bool wait_blocked_state(struct task_struct *task, long state)
 {
 	unsigned long until = jiffies + 2 * HZ;
 	do {
-		if (READ_ONCE(task->state) == state &&
-		    !smp_load_acquire(&task->on_cpu))
+		bool blocked = READ_ONCE(task->state) == state;
+
+#ifdef CONFIG_SMP
+		/* Pair with the peer's release of on_cpu at switch-out. */
+		blocked = blocked && !smp_load_acquire(&task->on_cpu);
+#endif
+		if (blocked)
 			return true;
 		usleep_range(100, 200);
 	} while (time_before(jiffies, until));

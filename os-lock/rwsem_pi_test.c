@@ -155,15 +155,20 @@ static bool blocked_on_sem(struct peer *p)
 	if (!wait_for_completion_timeout(&p->started, WAIT_TIME))
 		return false;
 	do {
+		bool blocked = READ_ONCE(p->task->state) == p->state;
+
+#ifdef CONFIG_SMP
+		/* Pair with the peer's release of on_cpu at switch-out. */
+		blocked = blocked && !smp_load_acquire(&p->task->on_cpu);
+#endif
 		if (completion_done(&p->finished))
 			return false;
-		if (READ_ONCE(p->task->state) == p->state &&
-		    !smp_load_acquire(&p->task->on_cpu))
-			return !completion_done(&p->finished);
+		if (blocked)
+			return true;
 		usleep_range(100, 200);
 	} while (time_before(jiffies, until));
-	pr_err("RWT_BLOCK_TIMEOUT,state=%ld,expected=%d,on_cpu=%d\n",
-	       READ_ONCE(p->task->state), p->state, READ_ONCE(p->task->on_cpu));
+	pr_err("RWT_BLOCK_TIMEOUT,state=%ld,expected=%d\n",
+	       READ_ONCE(p->task->state), p->state);
 	return false;
 }
 
@@ -239,31 +244,38 @@ static int check_readers(int cpu)
 		      remote_held == r.prio && r.cpu == cpu && !rwsem_is_locked(&sem));
 }
 
-static int check_writers(int cpu)
+static int check_writers(int cpu, bool pi)
 {
 	struct rw_semaphore sem;
 	struct peer a = { .sem = &sem, .write = true, .state = TASK_UNINTERRUPTIBLE };
 	struct peer b = { .sem = &sem, .write = true, .state = TASK_UNINTERRUPTIBLE };
 	bool pass;
 
-	init_rwsem(&sem);
+	if (pi)
+		init_rwsem_pi(&sem);
+	else
+		init_rwsem(&sem);
 	down_write(&sem);
 	pass = !start_peer(&a, cpu) && blocked_on_sem(&a) &&
 		!start_peer(&b, cpu) && blocked_on_sem(&b);
 	downgrade_write(&sem);
+	if (pass && pi)
+		pass = rwsem_is_contended(&sem);
 	if (pass)
 		pass = blocked_on_sem(&a) && blocked_on_sem(&b);
 	up_read(&sem);
 	/* Do not assume the writer selected first. Allow either to leave. */
-	if (pass) {
+	if (a.task)
 		complete(&a.release);
+	if (b.task)
 		complete(&b.release);
+	if (pass) {
 		pass = wait_for_completion_timeout(&a.finished, WAIT_TIME) &&
 		       wait_for_completion_timeout(&b.finished, WAIT_TIME);
 	}
 	stop_peer(&a);
 	stop_peer(&b);
-	return result("downgrade_and_writers", pass &&
+	return result(pi ? "pi_downgrade_queued_writers" : "downgrade_and_writers", pass &&
 		      (a.release_ns <= b.acquire_ns || b.release_ns <= a.acquire_ns) &&
 		      !rwsem_is_locked(&sem));
 }
@@ -293,18 +305,23 @@ static int check_signals(int cpu, bool write, int state, const char *name)
 	return result(name, pass && !rwsem_is_locked(&sem));
 }
 
-static int check_non_owner(int cpu)
+static int check_non_owner(int cpu, struct rw_semaphore *sem, const char *name)
 {
-	struct rw_semaphore sem;
-	struct peer w = { .sem = &sem, .write = true, .state = TASK_UNINTERRUPTIBLE };
-	struct peer release = { .sem = &sem, .release_non_owner = true };
+	struct peer w = { .sem = sem, .write = true, .state = TASK_UNINTERRUPTIBLE };
+	struct peer release = { .sem = sem, .release_non_owner = true };
 	bool pass;
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	unsigned int slots = current->rwsem_boost_nr;
+#endif
 
-	init_rwsem(&sem);
-	down_read_non_owner(&sem);
-	pass = !start_peer(&w, cpu) && blocked_on_sem(&w);
+	down_read_non_owner(sem);
+	pass = rwsem_is_locked(sem);
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	pass &= current->rwsem_boost_nr == slots;
+#endif
+	pass = pass && !start_peer(&w, cpu) && blocked_on_sem(&w);
 	if (!pass || start_peer(&release, cpu)) {
-		up_read_non_owner(&sem);
+		up_read_non_owner(sem);
 		pass = false;
 	} else {
 		pass = wait_for_completion_timeout(&release.finished, WAIT_TIME) &&
@@ -312,7 +329,7 @@ static int check_non_owner(int cpu)
 	}
 	stop_peer(&release);
 	stop_peer(&w);
-	return result("non_owner", pass && !rwsem_is_locked(&sem));
+	return result(name, pass && !rwsem_is_locked(sem));
 }
 
 static int check_no_pi(int cpu, bool write, const char *name)
@@ -945,12 +962,6 @@ static int check_initializers(void)
 	downgrade_write(&static_pi_sem);
 	up_read(&static_pi_sem);
 	pass &= !rwsem_is_locked(&static_pi_sem) && !rwsem_is_contended(&static_pi_sem);
-	if (!rwsem_uses_pi(&tagged)) {
-		down_read_non_owner(&tagged);
-		pass &= rwsem_is_locked(&tagged);
-		up_read_non_owner(&tagged);
-		pass &= !rwsem_is_locked(&tagged);
-	}
 	return result("initializers", pass);
 }
 
@@ -1032,6 +1043,7 @@ static int check_pi_helpers(void)
 	const struct { int count; unsigned long gate_owner; bool locked, contended; } states[] = {
 		{ RWSEM_PI_READER_BIAS, RT_MUTEX_PI_TAG, false, false },
 		{ RWSEM_PI_READER_BIAS + 2, RT_MUTEX_PI_TAG, true, false },
+		{ RWSEM_PI_READER_BIAS + 1, RT_MUTEX_PI_TAG | RT_MUTEX_HAS_WAITERS, true, true },
 		{ 2, RT_MUTEX_PI_TAG, true, true },
 		{ 0, RT_MUTEX_PI_TAG, true, false },
 		{ 0, RT_MUTEX_PI_TAG | RT_MUTEX_HAS_WAITERS, true, true },
@@ -1732,13 +1744,25 @@ static int __init rwsem_pi_test_init(void)
 		err = check_interruptible_reader_during_drain(cpu);
 	if (!err)
 		err = check_pi_downgrade(cpu);
+	if (!err)
+		err = check_writers(cpu, true);
+	if (!err)
+		err = check_non_owner(cpu, &static_pi_sem, "pi_non_owner");
+#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
+	if (!err) {
+		struct rw_semaphore sem;
+
+		init_rwsem_pi_boost(&sem);
+		err = check_non_owner(cpu, &sem, "boost_non_owner");
+	}
+#endif
 #endif
 	if (!err)
 		err = check_trylock(cpu);
 	if (!err)
 		err = check_readers(cpu);
 	if (!err)
-		err = check_writers(cpu);
+		err = check_writers(cpu, false);
 	if (!err)
 		err = check_signals(cpu, false, TASK_INTERRUPTIBLE, "read_interruptible");
 	if (!err)
@@ -1746,7 +1770,7 @@ static int __init rwsem_pi_test_init(void)
 	if (!err)
 		err = check_signals(cpu, true, TASK_KILLABLE, "write_killable");
 	if (!err)
-		err = check_non_owner(cpu);
+		err = check_non_owner(cpu, &static_sem, "non_owner");
 	if (!err)
 		err = check_no_pi(cpu, true, "reader_vs_sleeping_writer");
 	if (!err)

@@ -220,7 +220,7 @@ index 000000000..13db26038
 +#endif
 +#endif
 diff --git a/include/linux/rwsem.h b/include/linux/rwsem.h
-index debdd9c3a..1a4813ab2 100644
+index debdd9c3a..a532974cf 100644
 --- a/include/linux/rwsem.h
 +++ b/include/linux/rwsem.h
 @@ -17,6 +17,11 @@
@@ -288,7 +288,7 @@ index debdd9c3a..1a4813ab2 100644
  	return atomic_long_read(&sem->count) != 0;
  }
  
-@@ -110,14 +143,55 @@ do {								\
+@@ -110,14 +143,53 @@ do {								\
  	__init_rwsem((sem), #sem, &__key);			\
  } while (0)
  
@@ -328,8 +328,8 @@ index debdd9c3a..1a4813ab2 100644
 - * rwsem to see if somebody from an incompatible type is wanting access to the
 - * lock.
 + * Heuristic meant to be called by a current holder to check whether another
-+ * task is waiting for the rwsem (a draining writer for readers, or a gate
-+ * waiter when a writer holds the lock).
++ * task is waiting for the rwsem (a draining writer or a gate waiter,
++ * including during writer handoff after downgrade).
   */
  static inline int rwsem_is_contended(struct rw_semaphore *sem)
  {
@@ -337,8 +337,6 @@ index debdd9c3a..1a4813ab2 100644
 +	if (rwsem_uses_pi(sem)) {
 +		int count = atomic_read(&sem->pi.readers);
 +
-+		if (count < 0)
-+			return 0;
 +		if (count > 0 && count != RWSEM_PI_WRITER_BIAS)
 +			return 1;
 +		return ((unsigned long)READ_ONCE(sem->pi.gate.owner) &
@@ -348,7 +346,7 @@ index debdd9c3a..1a4813ab2 100644
  	return !list_empty(&sem->wait_list);
  }
  
-@@ -198,14 +272,18 @@ do {								\
+@@ -198,14 +270,18 @@ do {								\
   * [ This API should be avoided as much as possible - the
   *   proper abstraction for this case is completions. ]
   */
@@ -387,10 +385,10 @@ index 1c5bd595f..d0eb57bd5 100644
  #ifdef CONFIG_CGROUP_SCHED
  	struct task_group		*sched_task_group;
 diff --git a/kernel/Kconfig.locks b/kernel/Kconfig.locks
-index 3de8fd118..e77b67b79 100644
+index 3de8fd118..158aef2ba 100644
 --- a/kernel/Kconfig.locks
 +++ b/kernel/Kconfig.locks
-@@ -228,6 +228,58 @@ config MUTEX_SPIN_ON_OWNER
+@@ -228,6 +228,59 @@ config MUTEX_SPIN_ON_OWNER
  	def_bool y
  	depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW
  
@@ -409,8 +407,9 @@ index 3de8fd118..e77b67b79 100644
 +	help
 +	  Use an RT-Mutex admission gate for rwsems explicitly initialized
 +	  with init_rwsem_pi() or DECLARE_RWSEM_PI(). An active writer can
-+	  inherit priority; readers draining for a writer do not. PI instances
-+	  must not use non-owner read operations. All other rwsems continue
++	  inherit priority; readers draining for a writer do not. Paired
++	  non-owner reads participate in exclusion and drain, but do not
++	  register a task for scheduler boost. All other rwsems continue
 +	  to use the native implementation.
 +
 +config RWSEM_PI_SCHED_BOOST
@@ -420,7 +419,7 @@ index 3de8fd118..e77b67b79 100644
 +	help
 +	  Allow PI rwsems initialized by init_rwsem_pi_boost() to give active
 +	  fair-class readers a temporary weight boost during writer drain.
-+	  These locks are for owner-only use in task context. The boost does
++	  Only owner-tracked reads in task context receive the boost. It does
 +	  not change task priorities or replace RT-Mutex PI.
 +
 +config RWLOCK_PI
@@ -466,10 +465,10 @@ index 6d11cfb9b..ae9754a1d 100644
 +obj-$(CONFIG_LOCK_PI_STATS) += lock_pi_stats.o
 diff --git a/kernel/locking/lock_pi_stats.c b/kernel/locking/lock_pi_stats.c
 new file mode 100644
-index 000000000..b4af738ad
+index 000000000..dc17e198a
 --- /dev/null
 +++ b/kernel/locking/lock_pi_stats.c
-@@ -0,0 +1,109 @@
+@@ -0,0 +1,110 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Lightweight runtime observability counters for opt-in PI locks and
@@ -523,7 +522,8 @@ index 000000000..b4af738ad
 +{
 +	int i, cpu;
 +
-+	seq_puts(m, "# opt-in PI lock runtime statistics (write 0 to reset)\n");
++	seq_puts(m, "# pi_*: all RT-Mutex users, including PI futexes (write 0 to reset)\n"
++		    "# rwbase_pi_*: opt-in rwsem/rwlock; boost_c_*: rwsem scheduler boost\n");
 +	for (i = 0; i < LOCK_PI_STAT_NR; i++) {
 +		u64 sum = 0;
 +
@@ -1718,7 +1718,7 @@ index 000000000..6f1b3f824
 +}
 +EXPORT_SYMBOL(pi_write_unlock);
 diff --git a/kernel/locking/rwsem.c b/kernel/locking/rwsem.c
-index cc5cc889b..a5cab57a3 100644
+index cc5cc889b..f53bf66ae 100644
 --- a/kernel/locking/rwsem.c
 +++ b/kernel/locking/rwsem.c
 @@ -29,6 +29,10 @@
@@ -1986,7 +1986,7 @@ index cc5cc889b..a5cab57a3 100644
  void down_write_nested(struct rw_semaphore *sem, int subclass)
  {
  	might_sleep();
-@@ -1684,11 +1844,33 @@ int __sched down_write_killable_nested(struct rw_semaphore *sem, int subclass)
+@@ -1684,11 +1844,46 @@ int __sched down_write_killable_nested(struct rw_semaphore *sem, int subclass)
  }
  EXPORT_SYMBOL(down_write_killable_nested);
  
@@ -1995,8 +1995,16 @@ index cc5cc889b..a5cab57a3 100644
 +#if defined(CONFIG_DEBUG_LOCK_ALLOC) || defined(CONFIG_RWSEM_PI)
 +void down_read_non_owner(struct rw_semaphore *sem)
 +{
-+	if (WARN_ON_ONCE(rwsem_uses_pi(sem)))
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem)) {
++		might_sleep();
++		rwsem_pi_check_magic(sem);
++		/* Transferable reads cannot occupy a per-task boost slot. */
++		rwbase_pi_read_lock(&sem->pi.readers, &sem->pi.gate,
++				    TASK_UNINTERRUPTIBLE);
 +		return;
++	}
++#endif
 +#ifdef CONFIG_DEBUG_LOCK_ALLOC
 +	might_sleep();
 +	__down_read(sem);
@@ -2009,8 +2017,13 @@ index cc5cc889b..a5cab57a3 100644
 +
  void up_read_non_owner(struct rw_semaphore *sem)
  {
-+	if (WARN_ON_ONCE(rwsem_uses_pi(sem)))
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem)) {
++		rwsem_pi_check_magic(sem);
++		rwbase_pi_read_unlock(&sem->pi.readers, &sem->pi.gate);
 +		return;
++	}
++#endif
 +#ifdef CONFIG_DEBUG_LOCK_ALLOC
  	DEBUG_RWSEMS_WARN_ON(!is_rwsem_reader_owned(sem), sem);
  	__up_read(sem);

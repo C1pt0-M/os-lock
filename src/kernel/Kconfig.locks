@@ -243,8 +243,9 @@ config RWSEM_PI
 	help
 	  Use an RT-Mutex admission gate for rwsems explicitly initialized
 	  with init_rwsem_pi() or DECLARE_RWSEM_PI(). An active writer can
-	  inherit priority; readers draining for a writer do not. PI instances
-	  must not use non-owner read operations. All other rwsems continue
+	  inherit priority; readers draining for a writer do not. Paired
+	  non-owner reads participate in exclusion and drain, but do not
+	  register a task for scheduler boost. All other rwsems continue
 	  to use the native implementation.
 
 config RWSEM_PI_SCHED_BOOST
@@ -254,7 +255,7 @@ config RWSEM_PI_SCHED_BOOST
 	help
 	  Allow PI rwsems initialized by init_rwsem_pi_boost() to give active
 	  fair-class readers a temporary weight boost during writer drain.
-	  These locks are for owner-only use in task context. The boost does
+	  Only owner-tracked reads in task context receive the boost. It does
 	  not change task priorities or replace RT-Mutex PI.
 
 config RWLOCK_PI

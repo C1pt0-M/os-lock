@@ -29,7 +29,7 @@ static void example_read(struct rw_semaphore *sem)
 }
 ```
 
-前提：可睡眠任务上下文、IRQ 开启、同任务取放。不能用 `down_read_non_owner()` / `up_read_non_owner()`、IRQ/BH trylock、递归或读升级。初始化后不切换锁型；所有相关调用返回后才能回收。取消、trylock、`downgrade_write()` 和 Lockdep 继续遵循原 PI rwsem 接口。
+前提：可睡眠任务上下文、IRQ 开启、同任务取放。历史研究补丁禁止 non-owner 读。当前集成树允许成对使用 `down_read_non_owner()` 和 `up_read_non_owner()` 转交读锁，这些读者仅参与排空；Boost C 只跟踪同任务取放的读锁。IRQ/BH trylock、递归和读升级仍受限制。初始化后不切换锁型；所有相关调用返回后才能回收。取消、trylock、`downgrade_write()` 和 Lockdep 继续遵循原 PI rwsem 接口。
 
 ## 四槽、迁移与权重恢复
 
