@@ -10,6 +10,7 @@ check_path() { [[ $1 != *[[:space:]]* ]] || fail "Whitespace in path: $1"; }
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 prepare=false
+vcpus=4
 out=
 case ${1:-} in
     -h|--help) usage; exit 0 ;;
@@ -37,9 +38,12 @@ case ${1:-} in
         for file in .config Module.symvers Makefile include/config/kernel.release; do
             [[ -s $build/$file ]] || fail "Missing $build/$file (see OS_LOCK_README.md)"
         done
-        for opt in MUTEX_PI RWSEM_PI RWLOCK_PI SMP MODULES MODULE_UNLOAD; do
+        for opt in MUTEX_PI RWSEM_PI RWLOCK_PI MODULES MODULE_UNLOAD; do
             grep -qx "CONFIG_$opt=y" "$build/.config" || fail "CONFIG_$opt=y is required."
         done
+        if ! grep -qx 'CONFIG_SMP=y' "$build/.config"; then
+            vcpus=1
+        fi
         [[ -x $build/usr/gen_init_cpio ]] || fail 'Missing usr/gen_init_cpio; build bzImage first.'
         [[ -x /bin/busybox ]] || fail 'Install busybox-static.'
         headers=$(readelf -l /bin/busybox)
@@ -128,6 +132,9 @@ if [ -r /proc/lock_pi_stats ]; then
 fi
 echo PI_DEMO_DONE
 INIT
+    if ((vcpus == 1)); then
+        echo 'echo PI_DEMO_UP' >>"$out/init"
+    fi
     cat >"$out/initramfs.list" <<EOF
 dir /bin 0755 0 0
 dir /proc 0555 0 0
@@ -153,7 +160,7 @@ sha256sum -- "$kernel" "$initrd" >"$out/artifacts.sha256"
 if $prepare; then exit 0; fi
 
 log="$out/serial.log"
-if ! timeout -k 10s 300s qemu-system-x86_64 -accel kvm -cpu host -smp 4 -m 2G \
+if ! timeout -k 10s 300s qemu-system-x86_64 -accel kvm -cpu host -smp "$vcpus" -m 2G \
     -kernel "$kernel" -initrd "$initrd" -nographic -no-reboot -nic none \
     -append 'console=ttyS0 rdinit=/init nokaslr slab_nomerge loglevel=7 phase=pilot' \
     </dev/null 2>&1 | tr -d '\r' | tee "$log"; then
@@ -167,7 +174,11 @@ sed '/^DMESG_ARCHIVE_BEGIN$/,$d' "$log" >"$out/check.log"
 check="$out/check.log"
 need() { grep -Eq -- "$1" "$check" || fail "Missing marker ($1): $log"; }
 need '^GUEST_EXIT=0$'
-need '^CPUS=0-3(\[|$)'
+if ((vcpus == 1)) || { [[ ! -v build ]] && grep -qx PI_DEMO_UP "$check"; }; then
+    need '^CPUS=0(\[|$)'
+else
+    need '^CPUS=0-3(\[|$)'
+fi
 need '^CLOCK=kvm-clock(\[|$)'
 grep -q 'reboot: Power down' "$log" || fail "No clean shutdown: $log"
 if grep -qx PI_DEMO_DONE "$check"; then

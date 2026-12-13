@@ -175,8 +175,8 @@ void rwsem_boost_read_releasing(struct rw_semaphore *sem);
 
 /*
  * Heuristic meant to be called by a current holder to check whether another
- * task is waiting for the rwsem (a draining writer for readers, or a gate
- * waiter when a writer holds the lock).
+ * task is waiting for the rwsem (a draining writer or a gate waiter,
+ * including during writer handoff after downgrade).
  */
 static inline int rwsem_is_contended(struct rw_semaphore *sem)
 {
@@ -184,8 +184,6 @@ static inline int rwsem_is_contended(struct rw_semaphore *sem)
 	if (rwsem_uses_pi(sem)) {
 		int count = atomic_read(&sem->pi.readers);
 
-		if (count < 0)
-			return 0;
 		if (count > 0 && count != RWSEM_PI_WRITER_BIAS)
 			return 1;
 		return ((unsigned long)READ_ONCE(sem->pi.gate.owner) &

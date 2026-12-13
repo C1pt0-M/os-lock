@@ -1849,8 +1849,16 @@ EXPORT_SYMBOL(down_write_killable_nested);
 #if defined(CONFIG_DEBUG_LOCK_ALLOC) || defined(CONFIG_RWSEM_PI)
 void down_read_non_owner(struct rw_semaphore *sem)
 {
-	if (WARN_ON_ONCE(rwsem_uses_pi(sem)))
+#ifdef CONFIG_RWSEM_PI
+	if (rwsem_uses_pi(sem)) {
+		might_sleep();
+		rwsem_pi_check_magic(sem);
+		/* Transferable reads cannot occupy a per-task boost slot. */
+		rwbase_pi_read_lock(&sem->pi.readers, &sem->pi.gate,
+				    TASK_UNINTERRUPTIBLE);
 		return;
+	}
+#endif
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 	might_sleep();
 	__down_read(sem);
@@ -1863,8 +1871,13 @@ EXPORT_SYMBOL(down_read_non_owner);
 
 void up_read_non_owner(struct rw_semaphore *sem)
 {
-	if (WARN_ON_ONCE(rwsem_uses_pi(sem)))
+#ifdef CONFIG_RWSEM_PI
+	if (rwsem_uses_pi(sem)) {
+		rwsem_pi_check_magic(sem);
+		rwbase_pi_read_unlock(&sem->pi.readers, &sem->pi.gate);
 		return;
+	}
+#endif
 #ifdef CONFIG_DEBUG_LOCK_ALLOC
 	DEBUG_RWSEMS_WARN_ON(!is_rwsem_reader_owned(sem), sem);
 	__up_read(sem);

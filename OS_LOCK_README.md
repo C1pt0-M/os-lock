@@ -24,6 +24,8 @@ Mutex 直连 RT-Mutex；rwsem 和 rwlock 共享读者计数、写者 gate、DRAI
 - **rwsem（40 B）**：`init_rwsem_pi()` / `DECLARE_RWSEM_PI()` 启用后，原生字段与 PI gate/读计数状态共用 union；并发读者不串行化。`WAIT_GATE` 可向持 gate 的写者捐赠；`DRAIN` 等的是活跃匿名读者，不承诺向每个读者捐赠。额外提供默认关闭的二级可选开关 `CONFIG_RWSEM_PI_SCHED_BOOST`（Boost C，详见 [rwsem-pi 设计与结果](os-lock/research/rwsem-pi/README.md)）：关闭时保持 `rw_semaphore` 40 B 零膨胀；开启后可通过 `init_rwsem_pi_boost()` 按对象启用延迟登记的 CFS 权重辅助（普通 x86-64 下 56 B），缓解被抢占 fair 读者导致的 DRAIN 长尾。
 - **rwlock（原生 8 B，独立 PI 型 40 B）**：不全局扩大 `rwlock_t`，原生自旋锁和 `filp` 256 B 槽保持不变。新调用点用 `rwlock_init_pi()` / `DEFINE_RWLOCK_PI()` 与 `pi_read_*()` / `pi_write_*()`，仅用于可睡眠任务上下文。没有 PI 的 BH/IRQ 变体，类型与编译负例阻止把 PI 对象交给原生 BH/IRQ API；运行期上下文约束仍须遵守。关闭开关时类型别名到原生锁，调用点仍需遵循两种配置的共同安全子集。详见 [rwlock 契约与测试](os-lock/rwlock-pi-tests.md)。
 
+PI rwsem 支持成对使用 `down_read_non_owner()` 和 `up_read_non_owner()`。可转交的读锁计入活跃读者，参与写者排空，跳过按任务登记的 Boost C 权重调整。
+
 上述大小限于普通 x86-64 验收配置，不外推到 Lockdep 等调试配置。
 
 ## `gitee-work` 的 rwlock PI 正式交付
@@ -89,6 +91,10 @@ fi
 ```
 
 新打包的客体逐个运行 Mutex/rwsem/rwlock 功能、原生/PI 反转对照及六种三锁排列（4 vCPU 下 12 条链）；若开启了 `CONFIG_RWSEM_PI_SCHED_BOOST=y`，脚本还会自动编译 `/rwsem-test-dl` 并追加运行 7 组 Boost C 回归与 DRAIN 对照；若开启了 `CONFIG_LOCK_PI_STATS=y`（默认关闭，不影响锁大小与快路径），脚本还会在开头清零并在结尾打印 `/proc/lock_pi_stats` 全局统计。成功时输出 `DEMO_PASS,...`、12 条 `RLP_CHAIN,...,PASS`、`GUEST_EXIT=0` 及 `PI DEMO PASS`。`serial.log` 与镜像哈希留在脚本打印的输出目录。
+
+检查真正的 x86 UP 配置时，在独立构建目录按上例配置，并在 `olddefconfig` 前额外执行 `scripts/config --file "$build/.config" -d SMP -e PREEMPT`。同一脚本会编译全部三个模块并使用 1 个 vCPU，链测试的两种布局此时都在同一 CPU 上运行。
+
+统计文件中的 `pi_*` 汇总所有 RT-Mutex 使用者（包括 PI-futex），`rwbase_pi_*` 记录 PI 读写锁排空，`boost_c_*` 记录 rwsem 调度辅助。
 
 ### ARM64 交叉编译与 QEMU 弱序架构验证
 

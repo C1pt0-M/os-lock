@@ -51,7 +51,8 @@ static int lock_pi_stats_show(struct seq_file *m, void *v)
 {
 	int i, cpu;
 
-	seq_puts(m, "# opt-in PI lock runtime statistics (write 0 to reset)\n");
+	seq_puts(m, "# pi_*: all RT-Mutex users, including PI futexes (write 0 to reset)\n"
+		    "# rwbase_pi_*: opt-in rwsem/rwlock; boost_c_*: rwsem scheduler boost\n");
 	for (i = 0; i < LOCK_PI_STAT_NR; i++) {
 		u64 sum = 0;
 
