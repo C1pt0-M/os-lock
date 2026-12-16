@@ -1,0 +1,38 @@
+--- a/paired.c
++++ b/paired.c
+@@ -793,7 +793,7 @@
+ 	int n, placement;
+ 	for (n = 0; n < 6; n++)
+ 		for (placement = 0; placement < 2; placement++) {
+-			struct chain s;
++			static struct chain s;
+ 			struct chain_peer p[3] = {};
+ 			int i, base, boost, after, started = 0, ret = 0;
+ 			bool ok = true;
+@@ -880,7 +880,7 @@
+ 
+ 	for (n = 0; n < 2; n++)
+ 		for (placement = 0; placement < 2; placement++) {
+-			struct chain s;
++			static struct chain s;
+ 			struct chain_peer p[3] = {};
+ 			struct rt_mutex *top;
+ 			int first = cpumask_first(cpu_online_mask);
+@@ -1019,7 +1019,7 @@
+ 
+ 	for (n = 0; n < 2; n++)
+ 		for (placement = 0; placement < 2; placement++) {
+-			struct chain s;
++			static struct chain s;
+ 			struct rt_mutex *top;
+ 			struct chain_peer *p;
+ 			int cpu = task_cpu(current), started = 0, i;
+@@ -1161,7 +1161,7 @@
+ 	for (cpu = 0; cpu < (num_online_cpus() > 1 ? 2 : 1); cpu++)
+ 		for (write = 0; write < 2; write++)
+ 			for (m = 0; m < 2; m++) {
+-				struct test_lock l;
++				static struct test_lock l;
+ 				struct worker h = { .lock = &l,
+ 						    .high = true,
+ 						    .write = write },

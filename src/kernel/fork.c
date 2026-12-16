@@ -892,7 +892,9 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
 #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
 	/* Never share the parent's list, even on fork error paths. */
 	tsk->paired_readers = NULL;
-	tsk->paired_counted = 0;
+	tsk->paired_deep = 0;
+	/* The child must never inherit a live registry link. */
+	memset(tsk->paired_spill, 0, sizeof(tsk->paired_spill));
 #ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
 	tsk->paired_fail_alloc = false;
 #endif

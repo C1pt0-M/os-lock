@@ -25,19 +25,6 @@ static inline bool mr3_closed(struct rwlock_mr3 *l)
 	return atomic_long_read(&l->admission) & MR3_CLOSED;
 }
 
-struct mr3_link {
-	struct list_head list;
-	struct rwlock_mr3 *lock;
-};
-
-/* One stable, caller-owned guard per acquisition, through same-task unlock. */
-struct mr3_guard {
-	struct mr3_link link;
-	struct task_struct *owner;
-	struct rw_mr_source source;
-	wait_queue_head_t *drain;	/* bucket-locked, NULL until enrolled */
-};
-
 void mr3_init(struct rwlock_mr3 *l);
 void mr3_read_lock(struct rwlock_mr3 *l, struct mr3_guard *g);
 int mr3_read_trylock(struct rwlock_mr3 *l, struct mr3_guard *g);

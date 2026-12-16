@@ -648,6 +648,21 @@ struct rw_mr_source {
 	/* Immutable registry CPU while linked. Uses existing padding. */
 	unsigned int bucket_cpu;
 };
+
+struct rwlock_mr3;
+struct wait_queue_head;
+struct mr3_link {
+	struct list_head list;
+	struct rwlock_mr3 *lock;
+};
+
+/* One stable, caller-owned guard per acquisition, through same-task unlock. */
+struct mr3_guard {
+	struct mr3_link link;
+	struct task_struct *owner;
+	struct rw_mr_source source;
+	struct wait_queue_head *drain;	/* bucket-locked, NULL until enrolled */
+};
 #endif
 
 struct task_struct {
@@ -1033,7 +1048,7 @@ struct task_struct {
 	struct irq_work			*mr_notify;
 #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
 	struct paired_reader		*paired_readers;
-	unsigned int			paired_counted;
+	unsigned int			paired_deep;	/* owned per-lock reserve slots */
 #ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
 	bool				paired_fail_alloc;
 #endif
@@ -1392,6 +1407,10 @@ struct task_struct {
 					__mce_reserved : 62;
 	struct callback_head		mce_kill_me;
 	int				mce_count;
+#endif
+#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+	/* Task-private emergency slots, never shared across fork. */
+	struct mr3_guard		paired_spill[2];
 #endif
 
 	/*

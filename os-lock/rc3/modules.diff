@@ -1,0 +1,55 @@
+--- a/paired.c
++++ b/paired.c
+@@ -586,7 +586,7 @@
+ 		/* Successful write-try above closes the last sticky reader hints. */
+ 		bad += atomic_long_read(&s->lock.pair.backend.admission) != 0 ||
+ 		       atomic_read(&s->lock.pair.backend.writers) ||
+-		       atomic_read(&s->lock.pair.untracked) ||
++		       rt_mutex_is_locked(&s->lock.pair.spill_lock) || s->lock.pair.spill_guard.owner ||
+ 		       s->lock.pair.backend.pending ||
+ 		       READ_ONCE(s->lock.pair.backend.gate.owner) != NULL ||
+ 		       !RB_EMPTY_ROOT(&s->lock.pair.backend.gate.waiters.rb_root) ||
+@@ -641,7 +641,8 @@
+ 				continue;
+ 			for (m = 0; m < 2; m++)
+ 				for (round = 0; round < 6; round++) {
+-					struct test_lock l;
++					/* Single module-init caller, all tasks joined per round. */
++					static struct test_lock l;
+ 					struct worker h = { .write = write,
+ 							    .high = true },
+ 						      medium = { .medium =
+--- a/queue.c
++++ b/queue.c
+@@ -57,7 +57,9 @@
+ 	}
+ 	flush_signals(current);
+ 	if (current->prio != current->normal_prio || current->pi_blocked_on ||
+-	    current->paired_counted || current->mr_sources || current->mr_notify)
++	    current->paired_deep ||
++	    current->paired_spill[0].owner || current->paired_spill[1].owner ||
++	    current->mr_sources || current->mr_notify)
+ 		atomic_inc(&errors);
+ 	complete(&a->done);
+ 	return 0;
+@@ -187,7 +189,7 @@
+ 	}
+ 	if (line || atomic_read(&writes) != writers || atomic_read(&errors) ||
+ 	    atomic_read(&reads) != readers || atomic_read(&live) ||
+-	    atomic_read(&lock.backend.writers) || atomic_read(&lock.untracked) ||
++	    atomic_read(&lock.backend.writers) || rt_mutex_is_locked(&lock.spill_lock) || lock.spill_guard.owner ||
+ 	    lock.backend.pending || mr3_closed(&lock.backend) ||
+ 	    current->prio != current->normal_prio) {
+ 		pr_err("BOUND_FAIL mode=%d line=%d r=%d w=%d err=%d\n",
+--- a/state.c
++++ b/state.c
+@@ -9,7 +9,8 @@
+ {
+ 	if (IS_ENABLED(CONFIG_PROVE_LOCKING) && !READ_ONCE(debug_locks))
+ 		return -EINVAL;
+-	if (current->mr_sources || current->mr_notify || current->paired_counted ||
++	if (current->mr_sources || current->mr_notify || current->paired_deep ||
++	    current->paired_spill[0].owner || current->paired_spill[1].owner ||
+ 	    current->pi_blocked_on || current->prio != current->normal_prio)
+ 		return -EINVAL;
+ 	pr_info("RC2_STATE,%s,%d,%d,%d,%u\n", init_utsname()->release,

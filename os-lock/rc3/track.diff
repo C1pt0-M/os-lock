@@ -1,0 +1,380 @@
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -648,6 +648,21 @@
+ 	/* Immutable registry CPU while linked. Uses existing padding. */
+ 	unsigned int bucket_cpu;
+ };
++
++struct rwlock_mr3;
++struct wait_queue_head;
++struct mr3_link {
++	struct list_head list;
++	struct rwlock_mr3 *lock;
++};
++
++/* One stable, caller-owned guard per acquisition, through same-task unlock. */
++struct mr3_guard {
++	struct mr3_link link;
++	struct task_struct *owner;
++	struct rw_mr_source source;
++	struct wait_queue_head *drain;	/* bucket-locked, NULL until enrolled */
++};
+ #endif
+ 
+ struct task_struct {
+@@ -1033,7 +1048,7 @@
+ 	struct irq_work			*mr_notify;
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+ 	struct paired_reader		*paired_readers;
+-	unsigned int			paired_counted;
++	unsigned int			paired_deep;	/* owned per-lock reserve slots */
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
+ 	bool				paired_fail_alloc;
+ #endif
+@@ -1392,6 +1407,10 @@
+ 					__mce_reserved : 62;
+ 	struct callback_head		mce_kill_me;
+ 	int				mce_count;
++#endif
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++	/* Task-private emergency slots, never shared across fork. */
++	struct mr3_guard		paired_spill[2];
+ #endif
+ 
+ 	/*
+--- a/include/linux/rwlock_pi.h
++++ b/include/linux/rwlock_pi.h
+@@ -70,7 +70,9 @@
+ #ifdef CONFIG_RWLOCK_PI_PAIRED
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+ 	struct rwlock_mr3 backend;
+-	atomic_t untracked;
++	/* Only contended by readers exhausting every other source. */
++	struct rt_mutex spill_lock;
++	struct mr3_guard spill_guard;
+ #else
+ 	rwlock_pi_t backend;
+ #endif
+@@ -83,16 +85,22 @@
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+ void paired_mr_free_cache(struct task_struct *task);
+ int paired_mr_read_interruptible(struct rwlock_pi_pair *pair);
++/* Caller keeps a zeroed guard alive until same-task guarded release. */
++int paired_mr_read_guarded(struct rwlock_pi_pair *pair, struct mr3_guard *guard);
++int paired_mr_release_guarded(struct rwlock_pi_pair *pair, struct mr3_guard *guard);
+ int paired_mr_read_release(struct rwlock_pi_pair *pair);
+ int paired_mr_write_release(struct rwlock_pi_pair *pair);
+ int paired_mr_write_interruptible(struct rwlock_pi_pair *pair);
++#define __PAIR_SPILL(name) .spill_lock = __RT_MUTEX_INITIALIZER(name.spill_lock),
+ #define __PAIR_BACKEND(name) { .gate = __RT_MUTEX_INITIALIZER(name.gate), \
+ 	.writers = ATOMIC_INIT(0), .admission = ATOMIC_LONG_INIT(0) }
+ #else
++#define __PAIR_SPILL(name)
+ #define __PAIR_BACKEND(name) __RWLOCK_PI_UNLOCKED(name)
+ #endif
+ #define __RWLOCK_PAIR_INITIALIZER(name) {				\
+ 	.front.paired.cookie = RWLOCK_PAIR_COOKIE(&(name).front),	\
++	__PAIR_SPILL(name)					\
+ 	.backend = __PAIR_BACKEND(name.backend),			\
+ }
+ 
+--- a/include/linux/rwlock_mr3.h
++++ b/include/linux/rwlock_mr3.h
+@@ -25,19 +25,6 @@
+ 	return atomic_long_read(&l->admission) & MR3_CLOSED;
+ }
+ 
+-struct mr3_link {
+-	struct list_head list;
+-	struct rwlock_mr3 *lock;
+-};
+-
+-/* One stable, caller-owned guard per acquisition, through same-task unlock. */
+-struct mr3_guard {
+-	struct mr3_link link;
+-	struct task_struct *owner;
+-	struct rw_mr_source source;
+-	wait_queue_head_t *drain;	/* bucket-locked, NULL until enrolled */
+-};
+-
+ void mr3_init(struct rwlock_mr3 *l);
+ void mr3_read_lock(struct rwlock_mr3 *l, struct mr3_guard *g);
+ int mr3_read_trylock(struct rwlock_mr3 *l, struct mr3_guard *g);
+--- a/kernel/Kconfig.locks
++++ b/kernel/Kconfig.locks
+@@ -307,9 +307,11 @@
+ 	  early init, same-task release, no recursion or upgrades. Each
+ 	  task caches one reader record until task destruction. On memory
+ 	  pressure eight shared emergency records preserve donor links.
+-	  If all are busy, blocking readers use counted admission without
+-	  individual donation. Try-read can fail without a record.
+-	  Changes task_struct and the paired layout. Rebuild all modules.
++	  Two task-private guards cover concurrent allocation failures
++	  beyond the pool. Deeper blocking reads serialize on a dedicated
++	  PI mutex per pair to use its guard. Keep a consistent lock order
++	  and do not depend on simultaneous admission of other readers.
++	  Try-read can fail without a record. Rebuild all modules.
+ 
+ config RWLOCK_PI_PAIRED_MR_TEST
+ 	bool "Enable fault injection for paired MR reader allocations"
+@@ -318,7 +320,7 @@
+ 	help
+ 	  Test kernels only. Allow a test module to fail the next reader
+ 	  allocation in the current task.
+-	  This exercises counted admission, cancellation and the failed
++	  This exercises emergency admission, cancellation and the failed
+ 	  trylock path without affecting allocations by other tasks.
+ 	  Disable this option outside the isolated QEMU test image.
+ 
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -892,7 +892,9 @@
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+ 	/* Never share the parent's list, even on fork error paths. */
+ 	tsk->paired_readers = NULL;
+-	tsk->paired_counted = 0;
++	tsk->paired_deep = 0;
++	/* The child must never inherit a live registry link. */
++	memset(tsk->paired_spill, 0, sizeof(tsk->paired_spill));
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
+ 	tsk->paired_fail_alloc = false;
+ #endif
+--- a/kernel/locking/rwlock_pi.c
++++ b/kernel/locking/rwlock_pi.c
+@@ -122,7 +122,8 @@
+ 	BUG_ON((unsigned long)pair & 15);
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+ 	mr3_init(&pair->backend);
+-	atomic_set(&pair->untracked, 0);
++	__rt_mutex_init(&pair->spill_lock, name, key);
++	pair->spill_guard.owner = NULL;
+ #else
+ 	__rwlock_init_pi(&pair->backend, name, key);
+ #endif
+--- a/kernel/locking/rwlock_paired_mr.h
++++ b/kernel/locking/rwlock_paired_mr.h
+@@ -1,7 +1,6 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ /* Included by rwlock_pi.c for the paired MR backend. */
+ #include <linux/slab.h>
+-#include <linux/wait_bit.h>
+ 
+ /*
+  * Only current manipulates the chain. Other tasks see guard through
+@@ -29,11 +28,14 @@
+ void paired_mr_free_cache(struct task_struct *task)
+ {
+ 	struct paired_reader *r = task->paired_readers;
++	unsigned int i;
+ 
+ 	/* An active guard is not an idle allocation. A reserve slot is
+ 	 * never heap memory. Neither may be passed to kfree here.
+ 	 */
+-	if (WARN_ON_ONCE(task->paired_counted ||
++	for (i = 0; i < ARRAY_SIZE(task->paired_spill); i++)
++		WARN_ON_ONCE(task->paired_spill[i].owner);
++	if (WARN_ON_ONCE(task->paired_deep ||
+ 			 (r && (pair_borrowed(r) || r->guard.owner || r->next))))
+ 		return;
+ 	kfree(r);
+@@ -95,26 +97,72 @@
+ }
+ 
+ /*
+- * Low memory: serialize admission with the gate instead of touching
+- * the bitmap. A gate owner never admits us after closing. A writer
+- * keeps the gate until both registered and counted readers have left.
+- * These exceptional readers retain exclusion but get no direct PI.
++ * No memory allocation or global wait here. A deep reader reserves the
++ * pair's own guard before MR admission. No writer or ordinary reader ever
++ * takes spill_lock. It is held across the read, never across a bucket lock
++ * acquisition in the reverse direction. The owner inherits via rt_mutex
++ * and the actual reader via MR, even when both queues are occupied.
+  */
+-static int pair_counted_read(struct rwlock_pi_pair *p, bool interruptible)
+-{
++static noinline int pair_spill_read(struct rwlock_pi_pair *p, bool interruptible)
++{
++	struct mr3_guard *g;
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(current->paired_spill); i++) {
++		g = &current->paired_spill[i];
++		if (!g->owner) {
++			if (interruptible)
++				return mr3_read_lock_interruptible(&p->backend, g);
++			mr3_read_lock(&p->backend, g);
++			return 0;
++		}
++	}
++
++	g = &p->spill_guard;
+ 	if (interruptible) {
+-		int ret = rt_mutex_lock_interruptible(&p->backend.gate);
+-
++		ret = rt_mutex_lock_interruptible(&p->spill_lock);
+ 		if (ret)
+ 			return ret;
++		ret = mr3_read_lock_interruptible(&p->backend, g);
++		if (ret) {
++			rt_mutex_unlock(&p->spill_lock);
++			return ret;
++		}
+ 	} else {
+-		rt_mutex_lock(&p->backend.gate);
+-	}
+-	current->paired_counted++;
+-	atomic_inc(&p->untracked);
+-	rt_mutex_unlock(&p->backend.gate);
+-	return 0;
+-}
++		rt_mutex_lock(&p->spill_lock);
++		mr3_read_lock(&p->backend, g);
++	}
++	current->paired_deep++;
++	return 0;
++}
++
++/* An explicitly supplied guard bypasses even the per-pair reserve. */
++int paired_mr_read_guarded(struct rwlock_pi_pair *p, struct mr3_guard *g)
++{
++	if (!p || !g || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	if (g->owner)
++		return -EBUSY;
++	return mr3_read_lock_interruptible(&p->backend, g);
++}
++EXPORT_SYMBOL_GPL(paired_mr_read_guarded);
++
++int paired_mr_release_guarded(struct rwlock_pi_pair *p, struct mr3_guard *g)
++{
++	if (!p || !g || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	if (g->owner != current || g->link.lock != &p->backend ||
++	    g->source.bucket_cpu >= nr_cpu_ids)
++		return -EPERM;
++	mr3_read_unlock(&p->backend, g);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(paired_mr_release_guarded);
+ 
+ enum pair_mode { PAIR_BLOCK, PAIR_SIGNAL, PAIR_TRY };
+ 
+@@ -131,7 +179,7 @@
+ 			return -EBUSY;
+ 		r = pair_borrow();
+ 		if (!r)
+-			return pair_counted_read(p, mode == PAIR_SIGNAL);
++			return pair_spill_read(p, mode == PAIR_SIGNAL);
+ 	}
+ 	if (mode == PAIR_TRY)
+ 		ret = mr3_read_trylock(&p->backend, &r->guard) ? 0 : -EBUSY;
+@@ -185,8 +233,7 @@
+ static int pair_release_read(struct rwlock_pi_pair *p)
+ {
+ 	struct paired_reader **link = &current->paired_readers, *r;
+-	atomic_t *count = &p->untracked;
+-	int left;
++	unsigned int i;
+ 
+ 	if (pi_invalid_context())
+ 		return -EWOULDBLOCK;
+@@ -205,19 +252,22 @@
+ 		r = *link;
+ 	}
+ 
+-	/*
+-	 * A task with no fallback reads must never consume somebody
+-	 * else's count. The last-resort counter is not an owner list.
+-	 * Never touch the object after dropping the last reference.
++	for (i = 0; i < ARRAY_SIZE(current->paired_spill); i++) {
++		struct mr3_guard *g = &current->paired_spill[i];
++
++		if (g->owner && g->link.lock == &p->backend)
++			return paired_mr_release_guarded(p, g);
++	}
++
++	/* Verify ownership before touching the shared guard. Do not let a
++	 * read on a different pair authorize release of this one.
+ 	 */
+-	if (!current->paired_counted)
++	if (!current->paired_deep || rt_mutex_owner(&p->spill_lock) != current)
+ 		return -EPERM;
+-	left = atomic_dec_if_positive(count);
+-	if (left < 0)
++	if (paired_mr_release_guarded(p, &p->spill_guard))
+ 		return -EPERM;
+-	current->paired_counted--;
+-	if (!left)
+-		wake_up_var(count);
++	current->paired_deep--;
++	rt_mutex_unlock(&p->spill_lock);
+ 	return 0;
+ }
+ 
+@@ -250,42 +300,9 @@
+ }
+ EXPORT_SYMBOL(paired_read_unlock);
+ 
+-static int pair_write(struct rwlock_pi_pair *p, enum pair_mode mode)
+-{
+-	atomic_t *count = &p->untracked;
+-	int ret;
+-
+-	if (mode == PAIR_TRY) {
+-		if (!mr3_write_trylock(&p->backend))
+-			return -EBUSY;
+-	} else if (mode == PAIR_SIGNAL) {
+-		ret = mr3_write_lock_interruptible(&p->backend);
+-		if (ret)
+-			return ret;
+-	} else {
+-		mr3_write_lock(&p->backend);
+-	}
+-
+-	if (likely(!atomic_read_acquire(count)))
+-		return 0;
+-	if (mode == PAIR_BLOCK) {
+-		wait_var_event(count, !atomic_read_acquire(count));
+-		return 0;
+-	}
+-	if (mode == PAIR_SIGNAL) {
+-		if (!wait_var_event_interruptible(count, !atomic_read_acquire(count)))
+-			return 0;
+-		ret = -EINTR;
+-	} else {
+-		ret = -EBUSY;
+-	}
+-	mr3_write_unlock(&p->backend);
+-	return ret;
+-}
+-
+ void paired_write_lock(rwlock_t *l)
+ {
+-	pair_write(pair_require(l), PAIR_BLOCK);
++	mr3_write_lock(&pair_require(l)->backend);
+ }
+ EXPORT_SYMBOL(paired_write_lock);
+ 
+@@ -295,14 +312,14 @@
+ 		return -EINVAL;
+ 	if (pi_invalid_context())
+ 		return -EWOULDBLOCK;
+-	return pair_write(p, PAIR_SIGNAL);
++	return mr3_write_lock_interruptible(&p->backend);
+ }
+ EXPORT_SYMBOL_GPL(paired_mr_write_interruptible);
+ 
+ int paired_write_trylock(rwlock_t *l)
+ {
+ 	return rwlock_pair_valid(l) && !pi_invalid_context() &&
+-	       !pair_write(container_of(l, struct rwlock_pi_pair, front), PAIR_TRY);
++	       mr3_write_trylock(&container_of(l, struct rwlock_pi_pair, front)->backend);
+ }
+ EXPORT_SYMBOL(paired_write_trylock);
+ 

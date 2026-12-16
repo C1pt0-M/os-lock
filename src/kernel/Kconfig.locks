@@ -307,9 +307,11 @@ config RWLOCK_PI_PAIRED_MR
 	  early init, same-task release, no recursion or upgrades. Each
 	  task caches one reader record until task destruction. On memory
 	  pressure eight shared emergency records preserve donor links.
-	  If all are busy, blocking readers use counted admission without
-	  individual donation. Try-read can fail without a record.
-	  Changes task_struct and the paired layout. Rebuild all modules.
+	  Two task-private guards cover concurrent allocation failures
+	  beyond the pool. Deeper blocking reads serialize on a dedicated
+	  PI mutex per pair to use its guard. Keep a consistent lock order
+	  and do not depend on simultaneous admission of other readers.
+	  Try-read can fail without a record. Rebuild all modules.
 
 config RWLOCK_PI_PAIRED_MR_TEST
 	bool "Enable fault injection for paired MR reader allocations"
@@ -318,7 +320,7 @@ config RWLOCK_PI_PAIRED_MR_TEST
 	help
 	  Test kernels only. Allow a test module to fail the next reader
 	  allocation in the current task.
-	  This exercises counted admission, cancellation and the failed
+	  This exercises emergency admission, cancellation and the failed
 	  trylock path without affecting allocations by other tasks.
 	  Disable this option outside the isolated QEMU test image.
 

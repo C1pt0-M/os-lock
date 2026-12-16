@@ -70,7 +70,9 @@ struct rwlock_pi_pair {
 #ifdef CONFIG_RWLOCK_PI_PAIRED
 #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
 	struct rwlock_mr3 backend;
-	atomic_t untracked;
+	/* Only contended by readers exhausting every other source. */
+	struct rt_mutex spill_lock;
+	struct mr3_guard spill_guard;
 #else
 	rwlock_pi_t backend;
 #endif
@@ -83,16 +85,22 @@ struct rwlock_pi_pair {
 #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
 void paired_mr_free_cache(struct task_struct *task);
 int paired_mr_read_interruptible(struct rwlock_pi_pair *pair);
+/* Caller keeps a zeroed guard alive until same-task guarded release. */
+int paired_mr_read_guarded(struct rwlock_pi_pair *pair, struct mr3_guard *guard);
+int paired_mr_release_guarded(struct rwlock_pi_pair *pair, struct mr3_guard *guard);
 int paired_mr_read_release(struct rwlock_pi_pair *pair);
 int paired_mr_write_release(struct rwlock_pi_pair *pair);
 int paired_mr_write_interruptible(struct rwlock_pi_pair *pair);
+#define __PAIR_SPILL(name) .spill_lock = __RT_MUTEX_INITIALIZER(name.spill_lock),
 #define __PAIR_BACKEND(name) { .gate = __RT_MUTEX_INITIALIZER(name.gate), \
 	.writers = ATOMIC_INIT(0), .admission = ATOMIC_LONG_INIT(0) }
 #else
+#define __PAIR_SPILL(name)
 #define __PAIR_BACKEND(name) __RWLOCK_PI_UNLOCKED(name)
 #endif
 #define __RWLOCK_PAIR_INITIALIZER(name) {				\
 	.front.paired.cookie = RWLOCK_PAIR_COOKIE(&(name).front),	\
+	__PAIR_SPILL(name)					\
 	.backend = __PAIR_BACKEND(name.backend),			\
 }
 

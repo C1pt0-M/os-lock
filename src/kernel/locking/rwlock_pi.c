@@ -122,7 +122,8 @@ void __rwlock_init_paired(struct rwlock_pi_pair *pair, const char *name,
 	BUG_ON((unsigned long)pair & 15);
 #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
 	mr3_init(&pair->backend);
-	atomic_set(&pair->untracked, 0);
+	__rt_mutex_init(&pair->spill_lock, name, key);
+	pair->spill_guard.owner = NULL;
 #else
 	__rwlock_init_pi(&pair->backend, name, key);
 #endif
