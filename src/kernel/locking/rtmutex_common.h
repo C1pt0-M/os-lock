@@ -35,8 +35,21 @@ struct rt_mutex_waiter {
 	struct rt_mutex		*deadlock_lock;
 #endif
 	int prio;
+#ifdef CONFIG_RWLOCK_PI_MULTI
+	bool mr_reader;
+#endif
 	u64 deadline;
 };
+
+#ifdef CONFIG_RWLOCK_PI_MULTI
+struct mr3_guard;
+struct rwlock_mr3;
+
+bool rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard);
+unsigned int rt_mutex_mr_grant(struct rwlock_mr3 *l, unsigned int limit);
+bool mr3_register_peer(struct rwlock_mr3 *l, struct mr3_guard *guard,
+		       struct task_struct *task);
+#endif
 
 /*
  * Various helpers to access the waiters-tree:
@@ -143,6 +156,9 @@ extern struct task_struct *rt_mutex_next_owner(struct rt_mutex *lock);
 extern void rt_mutex_init_proxy_locked(struct rt_mutex *lock,
 				       struct task_struct *proxy_owner);
 extern void rt_mutex_proxy_unlock(struct rt_mutex *lock);
+#ifdef CONFIG_RWLOCK_PI_MULTI
+void rt_mutex_mr_recompute(struct task_struct *p);
+#endif
 extern void rt_mutex_init_waiter(struct rt_mutex_waiter *waiter);
 extern int __rt_mutex_start_proxy_lock(struct rt_mutex *lock,
 				     struct rt_mutex_waiter *waiter,

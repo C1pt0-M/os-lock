@@ -1,0 +1,74 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Run from initramfs. No automatic writes to persistent media.
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t devtmpfs devtmpfs /dev || exit 1
+mkdir /stick
+# Keep the normal demo script and its module parameters. Stay up for export.
+sed '/^trap /d; /busybox --install/d' /init >/run-pi
+echo "PROJ63_BOOT quick=${PI_QUICK:-0}" >/dev/kmsg
+sh /run-pi >/dev/kmsg 2>&1
+rc=$?
+echo "GUEST_EXIT=$rc" >/dev/kmsg
+dmesg -s 4194304 >/result.log
+echo
+echo "PROJ63 finished. Kernel $(uname -r), quick=${PI_QUICK:-0}, guest exit $rc"
+echo "Validate the exported log with rc2/check.py before accepting the result."
+echo "PROJ63_READY" >/dev/kmsg
+
+usb_parts() {
+    for p in /sys/class/block/sd*/partition; do
+        [ -f "$p" ] || continue
+        case "$(readlink -f "$p")" in
+            */usb[0-9]*/*) basename "$(dirname "$p")" ;;
+        esac
+    done
+}
+
+save_log() {
+    usb_parts | grep -Fxq -- "$1" || return 1
+    dmesg -s 4194304 | grep -Ec 'I/O error|lost sync page write|FAT-fs .*error' >/errors
+    mount -t vfat -o ro,nosuid,nodev,noexec "/dev/$1" /stick || return 1
+    if [ "$(cat /stick/PROJ63.TAG 2>/dev/null)" != "PROJ63-RC2-LOGS" ]; then
+        umount /stick
+        return 1
+    fi
+    echo "Type SAVE to add one log to /dev/$1. Any other answer cancels."
+    read -r confirm
+    if [ "$confirm" != SAVE ] || ! mount -o remount,rw,nosuid,nodev,noexec "/dev/$1" /stick; then
+        umount /stick
+        return 1
+    fi
+    result=1
+    for n in $(seq 1 999); do
+        file=$(printf 'PI%03d.LOG' "$n")
+        [ ! -e "/stick/$file" ] || continue
+        if (set -C; cat /result.log >"/stick/$file") && cmp /result.log "/stick/$file"; then
+            result=0
+        fi
+        break
+    done
+    sync
+    umount /stick || return 1
+    [ "$result" = 0 ] || return 1
+    mount -t vfat -o ro,nosuid,nodev,noexec "/dev/$1" /stick || return 1
+    cmp /result.log "/stick/$file" || result=1
+    umount /stick || return 1
+    dmesg -s 4194304 | grep -Ec 'I/O error|lost sync page write|FAT-fs .*error' >/after
+    cmp -s /errors /after && [ "$result" = 0 ] || return 1
+    echo "Saved $file"
+    echo "PROJ63_SAVED $file" >/dev/kmsg
+}
+
+while :; do
+    echo "USB partitions: $(usb_parts | tr '\n' ' ')"
+    echo "Enter the test USB partition name to export, r to refresh, or p to power off."
+    echo "PROJ63_PROMPT" >/dev/kmsg
+    read -r target || { sleep 2; continue; }
+    case "$target" in
+        p) sync; poweroff -f ;;
+        r) continue ;;
+        *) save_log "$target" || echo "No confirmed save. Check USB partition and tag." ;;
+    esac
+done

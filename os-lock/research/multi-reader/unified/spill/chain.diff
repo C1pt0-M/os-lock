@@ -1,0 +1,120 @@
+--- a/join_test.c
++++ b/join_test.c
+@@ -23,7 +23,7 @@
+ };
+ static struct peer peers[NR];
+ static struct rwlock_pi_pair a, b;
+-static struct rwlock_pi_pair pair;
++static struct rwlock_pi_pair pair, pool[8];
+ static struct rw_semaphore sem;
+ static struct mutex tail;
+ static atomic_t bad = ATOMIC_INIT(0);
+@@ -46,6 +46,7 @@
+ 	struct peer *t = arg;
+ 	int id = t - peers;
+ 	struct rwlock_pi_pair *lock;
++	struct mr3_guard gb = { }, gx = { };
+ 
+ 	if (id >= WB)
+ 		allow_signal(SIGKILL);
+@@ -77,18 +78,32 @@
+ 		write_unlock(&pair);
+ 		break;
+ 	case R:
++		current->paired_fail_alloc = true;
+ 		read_lock(&a);
+-		read_lock(&b.front);
++		if (current->paired_spill.owner != current ||
++		    current->paired_spill.link.lock != &a.backend || current->paired_readers)
++			atomic_inc(&bad);
++		if (paired_mr_read_guarded(&b, &gb)) {
++			atomic_inc(&bad);
++			read_unlock(&a);
++			break;
++		}
+ 		complete(&t->ready);
+-		read_lock(&pair.front);
+-		read_unlock(&pair.front);
++		if (paired_mr_read_guarded(&pair, &gx) ||
++		    paired_mr_release_guarded(&pair, &gx))
++			atomic_inc(&bad);
+ 		read_unlock(&a.front);
+-		read_unlock(&b);
++		if (paired_mr_release_guarded(&b, &gb))
++			atomic_inc(&bad);
+ 		break;
+ 	case RA:
+ 	case RB:
+ 		lock = id == RA ? &a : &b;
++		current->paired_fail_alloc = true;
+ 		read_lock(&lock->front);
++		if (current->paired_spill.owner != current ||
++		    current->paired_spill.link.lock != &lock->backend || current->paired_readers)
++			atomic_inc(&bad);
+ 		complete(&t->ready);
+ 		wait_for_completion(&t->drop);
+ 		read_unlock(lock);
+@@ -102,15 +117,21 @@
+ 			write_unlock(lock);
+ 		break;
+ 	case H:
++		current->paired_fail_alloc = true;
+ 		complete(&t->ready);
+ 		t->rc = paired_mr_read_interruptible(&a);
+-		if (!t->rc)
++		if (!t->rc) {
++			if (current->paired_spill.owner != current)
++				atomic_inc(&bad);
+ 			read_unlock(&a);
++		}
+ 		break;
+ 	}
+ 	if (id >= WB)
+ 		flush_signals(current);
+-	if (current->prio != current->normal_prio || current->mr_sources ||
++	if (current->paired_spill.owner || current->paired_fail_alloc ||
++	    current->paired_counted || current->paired_readers ||
++	    current->prio != current->normal_prio || current->mr_sources ||
+ 	    current->mr_notify || current->pi_blocked_on || current->pi_top_task)
+ 		atomic_inc(&bad);
+ 	complete(&t->done);
+@@ -304,7 +325,7 @@
+ 	return 0;
+ }
+ 
+-static int __init probe_start(void)
++static int run_chains(void)
+ {
+ 	static const int prios[] = { 98, 49 };
+ 	static const int orders[] = { H, WB, RELEASE };
+@@ -325,6 +346,30 @@
+ 				if (ret)
+ 					return ret;
+ 			}
++	return 0;
++}
++
++/* Keep all eight shared records on unrelated locks for the entire run. */
++static int __init probe_start(void)
++{
++	int held = 0, ret = -EINVAL;
++
++	while (held < ARRAY_SIZE(pool)) {
++		struct rwlock_pi_pair *p = &pool[held++];
++
++		rwlock_init_paired(p);
++		current->paired_fail_alloc = true;
++		read_lock(p);
++		if (current->paired_fail_alloc || current->paired_spill.owner ||
++		    current->paired_counted || !current->paired_readers)
++			goto out;
++	}
++	ret = run_chains();
++out:
++	while (held)
++		read_unlock(&pool[--held]);
++	CHECK(!ret && !current->paired_spill.owner && !current->paired_counted);
++	pr_info("SPILL_CHAIN rounds=%u reserved=8 task_readers=3 guarded=2\n", rounds);
+ 	pr_info("JOIN_PASS rounds=%u cpus=%u\n", rounds, num_online_cpus());
+ 	return 0;
+ }

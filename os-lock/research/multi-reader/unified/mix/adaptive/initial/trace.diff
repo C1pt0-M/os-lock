@@ -1,0 +1,103 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -4,6 +4,7 @@
+ #include <linux/init.h>
+ #include <linux/irq_work.h>
+ #include <linux/hash.h>
++#include <trace/events/sched.h>
+ #include <linux/percpu.h>
+ #include <linux/rwlock_mr3.h>
+ #include <linux/sched/rt.h>
+@@ -488,20 +489,78 @@
+ 	return false;
+ }
+ 
++/* Diagnostic guest only. A single writer is bound to its CPU. */
++enum { ELAPSED, AWAY, SWITCHES, STEPS, HIT, ENTERED, NFIELDS };
++struct retry_sample {
++	u64 v[NFIELDS];
++	struct task_struct *watch;
++	u64 out;
++};
++
++static DEFINE_PER_CPU_ALIGNED(struct retry_sample, sample);
++static bool use_extra, registered;
++
++void mr3_first(bool extra, u64 *record);
++void mr3_first(bool extra, u64 *record)
++{
++	if (!registered && record)
++		record[STEPS] = 257;
++	else if (record)
++		memcpy(record, raw_cpu_ptr(&sample)->v, NFIELDS * sizeof(u64));
++	else
++		WRITE_ONCE(use_extra, extra);
++}
++EXPORT_SYMBOL_GPL(mr3_first);
++
++static void observe_switch(void *data, bool preempt, struct task_struct *prev,
++			   struct task_struct *next)
++{
++	struct retry_sample *r = this_cpu_ptr(&sample);
++
++	if (r->watch == prev) {
++		r->out = ktime_get_ns();
++		r->v[SWITCHES]++;
++	} else if (r->watch == next) {
++		r->v[AWAY] += ktime_get_ns() - r->out;
++	}
++}
++
++static int __init observe_init(void)
++{
++	registered = !register_trace_sched_switch(observe_switch, NULL);
++	return registered ? 0 : -EINVAL;
++}
++late_initcall(observe_init);
++
+ static bool mr3_retry_write(struct rwlock_mr3 *l)
+ {
++	struct retry_sample *r = raw_cpu_ptr(&sample);
+ 	unsigned int i;
+-
+-	if (!MR3_WRITE_RETRIES || num_online_cpus() < 2 ||
+-	    atomic_read(&l->writers) >= 2)
++	bool won = false;
++	u64 start;
++
++	if (num_online_cpus() < 2 || atomic_read(&l->writers) >= 2)
+ 		return false;
++	preempt_disable();
++	r->v[ENTERED] = 1;
++	r->watch = current;
++	start = ktime_get_ns();
++	preempt_enable();
+ 	for (i = MR3_WRITE_RETRIES; mr3_retry(l, i); i--) {
+ 		if (!atomic_read(&l->writers) && !rt_mutex_is_locked(&l->gate) &&
+-		    rt_mutex_trylock(&l->gate))
+-			return true;
++		    rt_mutex_trylock(&l->gate)) {
++			won = true;
++			break;
++		}
+ 		cpu_relax();
+ 	}
+-	return !i && mr3_handoff(l);
++	preempt_disable();
++	r->v[ELAPSED] = ktime_get_ns() - start;
++	r->watch = NULL;
++	preempt_enable();
++	r->v[STEPS] = MR3_WRITE_RETRIES - i + won;
++	r->v[HIT] = won;
++	return won || (!i && READ_ONCE(use_extra) && mr3_handoff(l));
+ }
+ 
+ /*
+@@ -515,6 +574,7 @@
+ 	int ret;
+ 
+ 	mr_context();
++	memset(raw_cpu_ptr(&sample), 0, sizeof(struct retry_sample));
+ 	if (likely(!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate)) ||
+ 	    (!interruptible && mr3_retry_write(l))) {
+ 		snapshot = mr3_close(l);

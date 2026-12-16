@@ -1,0 +1,15 @@
+--- a/paired.c
++++ b/paired.c
+@@ -454,9 +454,11 @@
+ 			.duration_ns = pressure ? 20ULL * NSEC_PER_SEC : 0,
+ 			.nr = pressure ? 4 : mixes[mix],
+ 		};
+-		struct load_worker w[8] = {};
++		/* Module init only. Join all workers before reuse. */
++		static struct load_worker w[8];
+ 		int i, cpu = 0, n, bad = 0, peak = 0;
+ 		u64 elapsed, total = 0, cpu_total = 0;
++		memset(w, 0, sizeof(w));
+ 		init_lock(&s.lock);
+ 		init_completion(&s.start);
+ 		for (i = 0; i < 8; i++) {

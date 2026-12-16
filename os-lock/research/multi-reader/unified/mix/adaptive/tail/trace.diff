@@ -1,0 +1,113 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -458,6 +458,45 @@
+ 	return 0;
+ }
+ 
++/* Instrument only the pin-bound, single-writer guest. */
++enum { START, MORE, STOP, QUEUE, GRANT, HINTS, WON, CUT, NFIELDS };
++struct tail_record {
++	u64 v[NFIELDS];
++};
++static DEFINE_PER_CPU_ALIGNED(struct tail_record, last);
++static unsigned int mode;
++
++void mr3_tail(unsigned int policy, u64 *out);
++void mr3_tail(unsigned int policy, u64 *out)
++{
++	if (out)
++		memcpy(out, raw_cpu_ptr(&last)->v, sizeof(struct tail_record));
++	else
++		WRITE_ONCE(mode, policy);
++}
++EXPORT_SYMBOL_GPL(mr3_tail);
++
++static bool tail_extend(struct rwlock_mr3 *l, unsigned int spread,
++			struct tail_record *r, unsigned int policy)
++{
++	unsigned int left = 16 * min(spread - 1, 8U);
++
++	for (; mr3_retry(l, left); left--) {
++		if (atomic_read(&l->writers) || mr3_closed(l) ||
++		    (!(left & 15) && !single_task_running()))
++			break;
++		if (policy == 3 && !(left & 15) &&
++		    ktime_get_ns() - r->v[MORE] >= 32000) {
++			r->v[CUT] = 1;
++			break;
++		}
++		if (!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate))
++			return true;
++		cpu_relax();
++	}
++	return false;
++}
++
+ /*
+  * Only after exhausting the normal budget. Sticky CPU hints can alias
+  * and outlive readers. Use them only to limit speculation, never to
+@@ -466,26 +505,23 @@
+ static noinline bool mr3_handoff(struct rwlock_mr3 *l)
+ {
+ 	unsigned long hints = atomic_long_read(&l->admission);
+-	unsigned int left, spread;
++	unsigned int policy = READ_ONCE(mode), spread;
++	struct tail_record *r = raw_cpu_ptr(&last);
++
++	if (!policy)
++		return false;
+ 
+ 	if (hints & MR3_CLOSED || atomic_read(&l->writers) ||
+ 	    !single_task_running())
+ 		return false;
+ 	spread = hweight_long(hints);
+-	if (spread < 2)
++	if (spread < (policy == 2 ? 4 : 2))
+ 		return false;
+-
+-	/* One owner-sampling interval per additional CPU hint. */
+-	left = 16 * min(spread - 1, 8U);
+-	for (; mr3_retry(l, left); left--) {
+-		if (atomic_read(&l->writers) || mr3_closed(l) ||
+-		    (!(left & 15) && !single_task_running()))
+-			break;
+-		if (!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate))
+-			return true;
+-		cpu_relax();
+-	}
+-	return false;
++	r->v[HINTS] = spread;
++	r->v[MORE] = ktime_get_ns();
++	r->v[WON] = tail_extend(l, spread, r, policy);
++	r->v[STOP] = ktime_get_ns();
++	return r->v[WON];
+ }
+ 
+ static bool mr3_retry_write(struct rwlock_mr3 *l)
+@@ -513,14 +549,18 @@
+ {
+ 	unsigned long snapshot;
+ 	int ret;
++	struct tail_record *r = raw_cpu_ptr(&last);
+ 
+ 	mr_context();
++	memset(r, 0, sizeof(*r));
++	r->v[START] = ktime_get_ns();
+ 	if (likely(!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate)) ||
+ 	    (!interruptible && mr3_retry_write(l))) {
+ 		snapshot = mr3_close(l);
+ 		goto drain;
+ 	}
+ 
++	r->v[QUEUE] = ktime_get_ns();
+ 	atomic_inc(&l->writers);
+ 	if (interruptible) {
+ 		ret = rt_mutex_lock_interruptible(&l->gate);
+@@ -531,6 +571,7 @@
+ 	} else {
+ 		rt_mutex_lock(&l->gate);
+ 	}
++	r->v[GRANT] = ktime_get_ns();
+ 	snapshot = mr3_close(l);
+ 	atomic_dec(&l->writers);
+ drain:

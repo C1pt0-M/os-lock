@@ -1,0 +1,47 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -488,20 +488,39 @@
+ 	return false;
+ }
+ 
++/* Guest only. Change between joined windows, never during a trial. */
++static unsigned int bench_budget = 256;
++static bool bench_extra, bench_local;
++
++void mr3_budget(unsigned int limit, bool extra, bool local);
++void mr3_budget(unsigned int limit, bool extra, bool local)
++{
++	if (limit == 256 || limit == 128) {
++		WRITE_ONCE(bench_budget, limit);
++		WRITE_ONCE(bench_extra, extra);
++		WRITE_ONCE(bench_local, local);
++	}
++}
++EXPORT_SYMBOL_GPL(mr3_budget);
++
+ static bool mr3_retry_write(struct rwlock_mr3 *l)
+ {
+-	unsigned int i;
+-
+-	if (!MR3_WRITE_RETRIES || num_online_cpus() < 2 ||
++	unsigned int i, limit = READ_ONCE(bench_budget);
++	bool local = READ_ONCE(bench_local);
++
++	if (!limit || num_online_cpus() < 2 ||
+ 	    atomic_read(&l->writers) >= 2)
+ 		return false;
+-	for (i = MR3_WRITE_RETRIES; mr3_retry(l, i); i--) {
++	for (i = limit; mr3_retry(l, i); i--) {
++		/* Give a local peer a chance after one sampling interval. */
++		if (local && i != limit && !(i & 15) && !single_task_running())
++			return false;
+ 		if (!atomic_read(&l->writers) && !rt_mutex_is_locked(&l->gate) &&
+ 		    rt_mutex_trylock(&l->gate))
+ 			return true;
+ 		cpu_relax();
+ 	}
+-	return !i && mr3_handoff(l);
++	return !i && READ_ONCE(bench_extra) && mr3_handoff(l);
+ }
+ 
+ /*

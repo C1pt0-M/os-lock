@@ -1,0 +1,5 @@
+92545acd895142e68f7ac1dc9a8e520b907441aa384bc5d60bb5c42111d4c856  os-lock/research/multi-reader/mr-v7.diff
+9c2302cd7d059a1bbf7d4fa6b111433f13abfaee3f9d153f2db8d6c84025cfe0  os-lock/research/multi-reader/chain/b3-on-mr.diff
+99ce87d7e1e8b9a0a0177a9bbd06489e6c12f660bf04d5c64dc56baf964d71d2  os-lock/research/multi-reader/unified/paired-mr.diff
+43101763c4e2705f9602d3eb12e3e9f98c47ba68393929cebfa8deb597757b28  os-lock/research/multi-reader/unified/mix/short.diff
+ceaa5c73044f22afada39bec3cf47940cf5eb351501115f1e7eac386008be8d1  os-lock/research/multi-reader/unified/mix/batch/batch.diff

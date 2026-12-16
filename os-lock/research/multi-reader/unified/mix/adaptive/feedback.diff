@@ -1,0 +1,87 @@
+Subject: [PATCH] locking: Bound writer retry extension (feedback)
+
+Check recent CPU hints and local contention after ordinary retries.
+Keep the admission protocol and PI wait path unchanged.
+---
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -7,6 +7,7 @@
+ #include <linux/percpu.h>
+ #include <linux/rwlock_mr3.h>
+ #include <linux/sched/rt.h>
++#include <linux/sched/stat.h>
+ #include <linux/sched/task.h>
+ #include <linux/sched/debug.h>
+ #include "rtmutex_common.h"
+@@ -23,6 +24,7 @@
+ 	struct list_head readers;
+ 	unsigned long bit;	/* immutable CPU hint, in bucket padding */
+ 	unsigned int cpu;
++	s8 retry_credit;	/* lossy per-CPU handoff history */
+ } ____cacheline_aligned_in_smp;
+ 
+ struct mr3_table {
+@@ -457,6 +459,54 @@
+ 	return 0;
+ }
+ 
++/*
++ * Only after exhausting the normal budget. Sticky CPU hints can alias
++ * and outlive readers. Use them only to limit speculation, never to
++ * decide whether the gate can be acquired. No second extension.
++ */
++static noinline bool mr3_handoff(struct rwlock_mr3 *l)
++{
++	unsigned long hints = atomic_long_read(&l->admission);
++	struct mr3_bucket *bucket;
++	unsigned int left, spread;
++	s8 credit;
++
++	if (hints & MR3_CLOSED || atomic_read(&l->writers) ||
++	    !single_task_running())
++		return false;
++	spread = hweight_long(hints);
++	if (spread < 2)
++		return false;
++
++	/*
++	 * A win permits eight consecutive misses. After that, probe
++	 * once per eight eligible handoffs. The bucket is permanent.
++	 * Migration or a hash collision may lose a sample or mix locks.
++	 * No feedback value grants access or changes the hard limit.
++	 */
++	bucket = &raw_cpu_ptr(&mr3_tables)->buckets[hash_ptr(l, MR3_BITS)];
++	credit = READ_ONCE(bucket->retry_credit);
++	if (credit < 0) {
++		WRITE_ONCE(bucket->retry_credit, credit + 1);
++		return false;
++	}
++
++	/* One owner-sampling interval per additional CPU hint. */
++	left = 16 * min(spread - 1, 8U);
++	for (; mr3_retry(l, left); left--) {
++		if (atomic_read(&l->writers) || mr3_closed(l) ||
++		    (!(left & 15) && !single_task_running()))
++			break;
++		if (!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate)) {
++			WRITE_ONCE(bucket->retry_credit, 8);
++			return true;
++		}
++		cpu_relax();
++	}
++	WRITE_ONCE(bucket->retry_credit, credit > 1 ? credit - 1 : -7);
++	return false;
++}
++
+ static bool mr3_retry_write(struct rwlock_mr3 *l)
+ {
+ 	unsigned int i;
+@@ -470,7 +520,7 @@
+ 			return true;
+ 		cpu_relax();
+ 	}
+-	return false;
++	return !i && mr3_handoff(l);
+ }
+ 
+ /*

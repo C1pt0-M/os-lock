@@ -1,0 +1,47 @@
+--- a/mix.c
++++ b/mix.c
+@@ -166,7 +166,11 @@
+ 		if (IS_ERR(w->task))
+ 			break;
+ 		get_task_struct(w->task);
+-		kthread_bind(w->task, n % num_online_cpus());
++		/* Writer stays on CPU 7. Only the reader placement changes. */
++		if (db)
++			kthread_bind(w->task, n);
++		else
++			kthread_bind(w->task, n % 4 == 3 ? 7 : n % 4);
+ 		wake_up_process(w->task);
+ 		wait_for_completion(&w->ready);
+ 	}
+@@ -210,7 +214,7 @@
+ {
+ 	int i, ret = -ENOMEM;
+ 
+-	if (order < 0 || order >= PATHS || (num_online_cpus() != 4 && num_online_cpus() != 8))
++	if (order < 0 || order >= PATHS || num_online_cpus() != 8)
+ 		return -EINVAL;
+ 	for (i = 0; i < N; ++i) {
+ 		workers[i].wait = kvcalloc(LIMIT, sizeof(u64), GFP_KERNEL);
+@@ -221,18 +225,11 @@
+ 	mr3_init(&direct);
+ 	readers = 7;
+ 	path = PAIR;
+-	for (i = 0; i < 5; i++) {
+-		static const char * const labels[] = {
+-			"short", "local", "spread", "both", "shared"
+-		};
+-		int j = (i + order * 2) % 5;
++	timed = true;
++	for (i = 0; i < 8; i++) {
++		unsigned int wide = (i + order) % 2;
+ 
+-		timed = false;
+-		ret = trial(labels[j], j, 0);
+-		if (ret)
+-			goto out;
+-		timed = true;
+-		ret = trial(labels[j], j, 0);
++		ret = trial(wide ? "wide" : "packed", i, wide);
+ 		if (ret)
+ 			goto out;
+ 	}

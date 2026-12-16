@@ -11,6 +11,7 @@
 #undef CREATE_TRACE_POINTS
 
 #include "sched.h"
+#include <linux/irq_work.h>
 
 #include <linux/nospec.h>
 
@@ -4842,12 +4843,28 @@ static void __setscheduler_prio(struct task_struct *p, int prio)
 		p->sched_class = &fair_sched_class;
 
 	p->prio = prio;
+#ifdef CONFIG_RWLOCK_PI_MULTI
+	/* One shot. Never take a waitqueue lock under pi_lock or rq->lock. */
+	if (unlikely(p->mr_notify)) {
+		struct irq_work *notify = p->mr_notify;
+
+		lockdep_assert_held(&p->pi_lock);
+		WRITE_ONCE(p->mr_notify, NULL);
+		irq_work_queue(notify);
+	}
+#endif
 }
 
 #ifdef CONFIG_RT_MUTEXES
 
-static inline int __rt_effective_prio(struct task_struct *pi_task, int prio)
+static inline int __rt_effective_prio(struct task_struct *p,
+				      struct task_struct *pi_task, int prio)
 {
+#ifdef CONFIG_RWLOCK_PI_MULTI
+	lockdep_assert_held(&p->pi_lock);
+	if (unlikely(p->mr_sources))
+		prio = min(prio, p->mr_sources->prio);
+#endif
 	if (pi_task)
 		prio = min(prio, pi_task->prio);
 
@@ -4858,7 +4875,7 @@ static inline int rt_effective_prio(struct task_struct *p, int prio)
 {
 	struct task_struct *pi_task = rt_mutex_get_top_task(p);
 
-	return __rt_effective_prio(pi_task, prio);
+	return __rt_effective_prio(p, pi_task, prio);
 }
 
 /*
@@ -4881,7 +4898,7 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
 	struct rq *rq;
 
 	/* XXX used to be waiter->prio, not waiter->task->prio */
-	prio = __rt_effective_prio(pi_task, p->normal_prio);
+	prio = __rt_effective_prio(p, pi_task, p->normal_prio);
 
 	/*
 	 * If nothing changed; bail early.

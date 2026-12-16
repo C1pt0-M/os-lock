@@ -640,6 +640,16 @@ struct wake_q_node {
 	struct wake_q_node *next;
 };
 
+#ifdef CONFIG_RWLOCK_PI_MULTI
+/* One link per live read slot, sorted by priority under task->pi_lock. */
+struct rw_mr_source {
+	struct rw_mr_source *next;
+	int prio;
+	/* Immutable registry CPU while linked. Uses existing padding. */
+	unsigned int bucket_cpu;
+};
+#endif
+
 struct task_struct {
 #ifdef CONFIG_THREAD_INFO_IN_TASK
 	/*
@@ -1018,6 +1028,17 @@ struct task_struct {
 #ifdef CONFIG_RT_MUTEXES
 	/* PI waiters blocked on a rt_mutex held by this task: */
 	struct rb_root_cached		pi_waiters;
+#ifdef CONFIG_RWLOCK_PI_MULTI
+	struct rw_mr_source		*mr_sources;
+	struct irq_work			*mr_notify;
+#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+	struct paired_reader		*paired_readers;
+	unsigned int			paired_counted;
+#ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
+	bool				paired_fail_alloc;
+#endif
+#endif
+#endif
 	/* Updated under owner's pi_lock and rq lock */
 	struct task_struct		*pi_top_task;
 	/* Deadlock detection and priority inheritance handling: */

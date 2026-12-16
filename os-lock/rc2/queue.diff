@@ -1,0 +1,52 @@
+--- a/bound.c
++++ b/queue.c
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Stage real waiters behind a closed gate. Count grants only after teardown. */
++/* Check externally visible queue behavior without kernel instrumentation. */
+ #include <linux/module.h>
+ #include <linux/kthread.h>
+ #include <linux/sched/signal.h>
+@@ -10,7 +10,6 @@
+ 
+ #define ROUNDS 10
+ 
+-extern void mr3_batch_stats(unsigned int limit, u64 *values);
+ enum scenario { CAP, BARRIER, DONATE, OVERTAKE, CANCEL, SCENARIOS };
+ enum role { READER, WRITER, FIFO_WRITER, KILL_WRITER, KILL_READER };
+ static DEFINE_PAIRED_RWLOCK(lock);
+@@ -127,7 +126,6 @@
+ 	int readers = nr - (mode != CAP && mode != DONATE);
+ 	int writers = mode == BARRIER || mode == OVERTAKE;
+ 	bool held = true;
+-	u64 v[14] = { };
+ 
+ 	init_completion(&drop);
+ 	atomic_set(&reads, 0);
+@@ -187,22 +185,17 @@
+ 		put_task_struct(a->task);
+ 		a->task = NULL;
+ 	}
+-	mr3_batch_stats(7, v);
+ 	if (line || atomic_read(&writes) != writers || atomic_read(&errors) ||
+ 	    atomic_read(&reads) != readers || atomic_read(&live) ||
+ 	    atomic_read(&lock.backend.writers) || atomic_read(&lock.untracked) ||
+ 	    lock.backend.pending || mr3_closed(&lock.backend) ||
+-	    current->prio != current->normal_prio || v[0] || v[1] + v[2] != readers ||
+-	    (mode == CAP && (v[13] != 1 || v[7] != 1)) ||
+-	    (mode == DONATE && v[13] != 1) ||
+-	    (mode == BARRIER && v[8] != 2) ||
+-	    ((mode == OVERTAKE || mode == CANCEL) && v[11] != 1)) {
+-		pr_err("BOUND_FAIL mode=%d line=%d r=%d w=%d err=%d gate=%llu peer=%llu\n",
++	    current->prio != current->normal_prio) {
++		pr_err("BOUND_FAIL mode=%d line=%d r=%d w=%d err=%d\n",
+ 		       mode, line, atomic_read(&reads), atomic_read(&writes),
+-		       atomic_read(&errors), v[1], v[2]);
++		       atomic_read(&errors));
+ 		return -EINVAL;
+ 	}
+-	pr_info("BOUND,%d,%d,%llu,%llu\n", round, mode, v[1], v[2]);
++	pr_info("QUEUE,%d,%d,%d,%d\n", round, mode, readers, writers);
+ 	return 0;
+ }
+ 

@@ -270,6 +270,58 @@ config RWLOCK_PI
 	  Without this option the type and six operations map to native rwlock_t;
 	  callers must also obey native non-sleeping critical-section rules.
 
+config RWLOCK_PI_PAIRED
+	bool "Experimental paired PI dispatch for x86-64 rwlock_t"
+	depends on RWLOCK_PI && X86_64 && SMP && QUEUED_RWLOCKS && QUEUED_SPINLOCKS
+	default n
+	help
+	  Allow the six basic rwlock operations on the front member of
+	  struct rwlock_pi_pair to use a co-located sleeping PI backend.
+	  The generic rwlock_t pointer path retains a byte check. Audited
+	  spin-only objects may use DEFINE_NATIVE_RWLOCK to avoid that
+	  check in non-debug builds. A pointer to a full pair enters the
+	  PI path directly, still checking its address-bound cookie.
+	  The paired object must remain at its original 16-byte aligned
+	  address from initialization until all users have stopped.
+	  Only explicitly paired locks in sleepable task context qualify.
+	  Never use raw, architecture, IRQ or BH operations on a pair.
+	  Rebuild all modules. Say N unless testing the experiment.
+
+config RWLOCK_PI_MULTI
+	bool "Experimental reader donation for sleepable task locks"
+	depends on X86_64 && SMP && IRQ_WORK && RWLOCK_PI
+	default n
+	help
+	  Enable a separate, caller-tracked reader API. A blocked writer
+	  can donate a fixed real-time priority to active readers. Use only
+	  in sleepable task context with same-task unlock, no recursion,
+	  upgrades or circular dependencies. No deadline budget transfer.
+	  Changes task_struct. Rebuild all modules. Say N for the base demo.
+
+config RWLOCK_PI_PAIRED_MR
+	bool "Use multi-reader PI for explicitly paired rwlocks"
+	depends on RWLOCK_PI_PAIRED && RWLOCK_PI_MULTI
+	default n
+	help
+	  Replace the paired backend with MR. Task context only, after
+	  early init, same-task release, no recursion or upgrades. Each
+	  task caches one reader record until task destruction. On memory
+	  pressure eight shared emergency records preserve donor links.
+	  If all are busy, blocking readers use counted admission without
+	  individual donation. Try-read can fail without a record.
+	  Changes task_struct and the paired layout. Rebuild all modules.
+
+config RWLOCK_PI_PAIRED_MR_TEST
+	bool "Enable fault injection for paired MR reader allocations"
+	depends on RWLOCK_PI_PAIRED_MR
+	default n
+	help
+	  Test kernels only. Allow a test module to fail the next reader
+	  allocation in the current task.
+	  This exercises counted admission, cancellation and the failed
+	  trylock path without affecting allocations by other tasks.
+	  Disable this option outside the isolated QEMU test image.
+
 config LOCK_PI_STATS
 	bool "Runtime statistics for opt-in PI locks (/proc/lock_pi_stats)"
 	default n

@@ -1,0 +1,53 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -22,7 +22,7 @@
+ 	u64 v[NSTAT];
+ };
+ static DEFINE_PER_CPU_ALIGNED(struct probe_stats, sample);
+-static unsigned int read_budget, drain_budget;
++static unsigned int read_budget, write_budget;
+ #define COUNT(x) this_cpu_inc(sample.v[x])
+ 
+ void mr3_experiment(unsigned int rb, unsigned int db, u64 *stats);
+@@ -32,7 +32,7 @@
+ 
+ 	/* Test harness calls only between trials, after all workers join. */
+ 	WRITE_ONCE(read_budget, rb);
+-	WRITE_ONCE(drain_budget, db);
++	WRITE_ONCE(write_budget, db);
+ 	for_each_possible_cpu(cpu) {
+ 		struct probe_stats *p = per_cpu_ptr(&sample, cpu);
+ 
+@@ -476,17 +476,6 @@
+ 		    mr3_empty(l, &changed))
+ 			break;
+ 		COUNT(DRAIN);
+-		if (!interruptible && !rt_prio(prio) && num_online_cpus() > 1) {
+-			unsigned int i = READ_ONCE(drain_budget);
+-
+-			while (i-- && !need_resched() && READ_ONCE(current->prio) == prio) {
+-				if (!READ_ONCE(l->pending) && mr3_empty(l, &changed)) {
+-					COUNT(SPIN_OK);
+-					return 0;
+-				}
+-				cpu_relax();
+-			}
+-		}
+ 		COUNT(WAIT);
+ 		if (mr3_wait(l, prio, interruptible, &changed)) {
+ 			mr3_scan(l, MAX_PRIO, MR3_CANCEL, &candidates,
+@@ -509,7 +498,13 @@
+ 	if (!MR3_RETRIES || num_online_cpus() < 2 ||
+ 	    atomic_read(&l->writers) >= 2)
+ 		return false;
+-	for (i = MR3_RETRIES; mr3_retry(l, i); i--) {
++	i = READ_ONCE(write_budget);
++	if (i == 257) {
++		if (!mr3_closed(l))
++			return false;
++		i = 256;
++	}
++	for (; mr3_retry(l, i); i--) {
+ 		if (!atomic_read(&l->writers) && !rt_mutex_is_locked(&l->gate) &&
+ 		    rt_mutex_trylock(&l->gate))
+ 			return true;

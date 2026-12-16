@@ -104,3 +104,89 @@ void pi_write_unlock(rwlock_pi_t *lock)
 	rwbase_pi_write_release(&lock->readers, &lock->gate, false);
 }
 EXPORT_SYMBOL(pi_write_unlock);
+
+#ifdef CONFIG_RWLOCK_PI_PAIRED
+void __rwlock_init_paired(struct rwlock_pi_pair *pair, const char *name,
+			  struct lock_class_key *key)
+{
+	BUILD_BUG_ON(offsetof(struct rwlock_pi_pair, front));
+	BUILD_BUG_ON(offsetof(rwlock_native_t, base));
+	BUILD_BUG_ON(sizeof(rwlock_native_t) != sizeof(rwlock_t));
+	BUILD_BUG_ON(__alignof__(rwlock_native_t) != __alignof__(rwlock_t));
+	BUILD_BUG_ON(offsetof(arch_rwlock_t, wlocked) != 0);
+	BUILD_BUG_ON(_QW_LOCKED != 0xff || _QW_WAITING != 0x100 ||
+		     _QR_BIAS != 0x200);
+	BUILD_BUG_ON(sizeof(arch_rwlock_t) != sizeof(unsigned long));
+	BUILD_BUG_ON(offsetof(rwlock_t, paired.cookie) != 0);
+	BUILD_BUG_ON(__alignof__(struct rwlock_pi_pair) < 16);
+	BUG_ON((unsigned long)pair & 15);
+#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+	mr3_init(&pair->backend);
+	atomic_set(&pair->untracked, 0);
+#else
+	__rwlock_init_pi(&pair->backend, name, key);
+#endif
+	WRITE_ONCE(pair->front.paired.cookie, RWLOCK_PAIR_COOKIE(&pair->front));
+}
+EXPORT_SYMBOL(__rwlock_init_paired);
+
+#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+#include "rwlock_paired_mr.h"
+#else
+static __always_inline rwlock_pi_t *paired_candidate(rwlock_t *lock)
+{
+	/* Check within the front before deriving the backend address. */
+	if (unlikely(!rwlock_pair_valid(lock)))
+		return NULL;
+	return &container_of(lock, struct rwlock_pi_pair, front)->backend;
+}
+
+static __always_inline rwlock_pi_t *paired_backend(rwlock_t *lock)
+{
+	rwlock_pi_t *backend = paired_candidate(lock);
+
+	BUG_ON(!backend);
+	return backend;
+}
+
+void paired_read_lock(rwlock_t *lock)
+{
+	pi_read_lock(paired_backend(lock));
+}
+EXPORT_SYMBOL(paired_read_lock);
+
+void paired_write_lock(rwlock_t *lock)
+{
+	pi_write_lock(paired_backend(lock));
+}
+EXPORT_SYMBOL(paired_write_lock);
+
+int paired_read_trylock(rwlock_t *lock)
+{
+	rwlock_pi_t *backend = paired_candidate(lock);
+
+	return backend ? pi_read_trylock(backend) : 0;
+}
+EXPORT_SYMBOL(paired_read_trylock);
+
+int paired_write_trylock(rwlock_t *lock)
+{
+	rwlock_pi_t *backend = paired_candidate(lock);
+
+	return backend ? pi_write_trylock(backend) : 0;
+}
+EXPORT_SYMBOL(paired_write_trylock);
+
+void paired_read_unlock(rwlock_t *lock)
+{
+	pi_read_unlock(paired_backend(lock));
+}
+EXPORT_SYMBOL(paired_read_unlock);
+
+void paired_write_unlock(rwlock_t *lock)
+{
+	pi_write_unlock(paired_backend(lock));
+}
+EXPORT_SYMBOL(paired_write_unlock);
+#endif
+#endif

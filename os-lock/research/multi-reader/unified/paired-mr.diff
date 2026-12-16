@@ -1,0 +1,584 @@
+Use the paired rwlock API with per-task multi-reader PI records.
+Compact the registry CPU into the donation source, borrow bounded
+emergency storage on allocation failure and validate unlocks.
+Apply after MR v7 and B3.
+---
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -645,6 +645,8 @@
+ struct rw_mr_source {
+ 	struct rw_mr_source *next;
+ 	int prio;
++	/* Immutable registry CPU while linked. Uses existing padding. */
++	unsigned int bucket_cpu;
+ };
+ #endif
+ 
+@@ -1029,6 +1031,13 @@
+ #ifdef CONFIG_RWLOCK_PI_MULTI
+ 	struct rw_mr_source		*mr_sources;
+ 	struct irq_work			*mr_notify;
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++	struct paired_reader		*paired_readers;
++	unsigned int			paired_counted;
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
++	bool				paired_fail_alloc;
++#endif
++#endif
+ #endif
+ 	/* Updated under owner's pi_lock and rq lock */
+ 	struct task_struct		*pi_top_task;
+--- a/include/linux/rwlock_mr3.h
++++ b/include/linux/rwlock_mr3.h
+@@ -34,7 +34,6 @@
+ struct mr3_guard {
+ 	struct mr3_link link;
+ 	struct task_struct *owner;
+-	struct mr3_bucket *bucket;
+ 	struct rw_mr_source source;
+ 	wait_queue_head_t *drain;	/* bucket-locked, NULL until enrolled */
+ };
+--- a/include/linux/rwlock_pi.h
++++ b/include/linux/rwlock_pi.h
+@@ -56,6 +56,10 @@
+ #define pi_write_unlock(lock) write_unlock(lock)
+ #endif
+ 
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++#include <linux/rwlock_mr3.h>
++#endif
++
+ /*
+  * Initialize before publication. Never copy a live pair or its front,
+  * switch its mode, or reclaim it while any caller can reach it.
+@@ -64,16 +68,32 @@
+ struct rwlock_pi_pair {
+ 	rwlock_t front;
+ #ifdef CONFIG_RWLOCK_PI_PAIRED
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++	struct rwlock_mr3 backend;
++	atomic_t untracked;
++#else
+ 	rwlock_pi_t backend;
++#endif
+ } __aligned(16);
+ #else
+ };
+ #endif
+ 
+ #ifdef CONFIG_RWLOCK_PI_PAIRED
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++void paired_mr_free_cache(struct task_struct *task);
++int paired_mr_read_interruptible(struct rwlock_pi_pair *pair);
++int paired_mr_read_release(struct rwlock_pi_pair *pair);
++int paired_mr_write_release(struct rwlock_pi_pair *pair);
++int paired_mr_write_interruptible(struct rwlock_pi_pair *pair);
++#define __PAIR_BACKEND(name) { .gate = __RT_MUTEX_INITIALIZER(name.gate), \
++	.writers = ATOMIC_INIT(0), .admission = ATOMIC_LONG_INIT(0) }
++#else
++#define __PAIR_BACKEND(name) __RWLOCK_PI_UNLOCKED(name)
++#endif
+ #define __RWLOCK_PAIR_INITIALIZER(name) {				\
+ 	.front.paired.cookie = RWLOCK_PAIR_COOKIE(&(name).front),	\
+-	.backend = __RWLOCK_PI_UNLOCKED(name.backend),			\
++	.backend = __PAIR_BACKEND(name.backend),			\
+ }
+ 
+ void __rwlock_init_paired(struct rwlock_pi_pair *pair, const char *name,
+--- a/kernel/Kconfig.locks
++++ b/kernel/Kconfig.locks
+@@ -298,6 +298,30 @@
+ 	  upgrades or circular dependencies. No deadline budget transfer.
+ 	  Changes task_struct. Rebuild all modules. Say N for the base demo.
+ 
++config RWLOCK_PI_PAIRED_MR
++	bool "Use multi-reader PI for explicitly paired rwlocks"
++	depends on RWLOCK_PI_PAIRED && RWLOCK_PI_MULTI
++	default n
++	help
++	  Replace the paired backend with MR. Task context only, after
++	  early init, same-task release, no recursion or upgrades. Each
++	  task caches one reader record until task destruction. On memory
++	  pressure eight shared emergency records preserve donor links.
++	  If all are busy, blocking readers use counted admission without
++	  individual donation. Try-read can fail without a record.
++	  Changes task_struct and the paired layout. Rebuild all modules.
++
++config RWLOCK_PI_PAIRED_MR_TEST
++	bool "Enable fault injection for paired MR reader allocations"
++	depends on RWLOCK_PI_PAIRED_MR
++	default n
++	help
++	  Test kernels only. Allow a test module to fail the next reader
++	  allocation in the current task.
++	  This exercises counted admission, cancellation and the failed
++	  trylock path without affecting allocations by other tasks.
++	  Disable this option outside the isolated QEMU test image.
++
+ config LOCK_PI_STATS
+ 	bool "Runtime statistics for opt-in PI locks (/proc/lock_pi_stats)"
+ 	default n
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -13,6 +13,9 @@
+  */
+ 
+ #include <linux/anon_inodes.h>
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++#include <linux/rwlock_pi.h>
++#endif
+ #include <linux/slab.h>
+ #include <linux/sched/autogroup.h>
+ #include <linux/sched/mm.h>
+@@ -459,6 +462,10 @@
+ 	 */
+ 	WARN_ON_ONCE(refcount_read(&tsk->stack_refcount) != 0);
+ #endif
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++	/* Only an idle cached reader can survive a valid task exit. */
++	paired_mr_free_cache(tsk);
++#endif
+ 	rt_mutex_debug_task_free(tsk);
+ 	ftrace_graph_exit_task(tsk);
+ 	arch_release_task_struct(tsk);
+@@ -882,6 +889,14 @@
+ 	stack_vm_area = task_stack_vm_area(tsk);
+ 
+ 	err = arch_dup_task_struct(tsk, orig);
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++	/* Never share the parent's list, even on fork error paths. */
++	tsk->paired_readers = NULL;
++	tsk->paired_counted = 0;
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
++	tsk->paired_fail_alloc = false;
++#endif
++#endif
+ 
+ 	/*
+ 	 * arch_dup_task_struct() clobbers the stack-related fields.  Make
+--- a/kernel/locking/rwlock_mr_common.h
++++ b/kernel/locking/rwlock_mr_common.h
+@@ -1,10 +1,15 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ #ifndef _LOCKING_RWLOCK_MR_COMMON_H
+ #define _LOCKING_RWLOCK_MR_COMMON_H
++static __always_inline bool mr_bad_context(void)
++{
++	return in_atomic() || in_interrupt() || irqs_disabled() ||
++	       READ_ONCE(current->state) != TASK_RUNNING;
++}
++
+ static void mr_context(void)
+ {
+-	BUG_ON(in_atomic() || in_interrupt() || irqs_disabled() ||
+-	       READ_ONCE(current->state) != TASK_RUNNING);
++	BUG_ON(mr_bad_context());
+ }
+ 
+ /* state or bucket -> holder's pi_lock -> rq. MAX_PRIO means unlinked. */
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -20,6 +20,7 @@
+ 	raw_spinlock_t guard;
+ 	struct list_head readers;
+ 	unsigned long bit;	/* immutable CPU hint, in bucket padding */
++	unsigned int cpu;
+ } ____cacheline_aligned_in_smp;
+ 
+ struct mr3_table {
+@@ -39,6 +40,7 @@
+ 			raw_spin_lock_init(&t->buckets[i].guard);
+ 			INIT_LIST_HEAD(&t->buckets[i].readers);
+ 			t->buckets[i].bit = BIT(cpu % MR3_SLOTS);
++			t->buckets[i].cpu = cpu;
+ 		}
+ 	}
+ 	return 0;
+@@ -123,7 +125,7 @@
+ 	if (ok) {
+ 		g->owner = current;
+ 		g->link.lock = l;
+-		g->bucket = b;
++		g->source.bucket_cpu = b->cpu;
+ 		g->drain = NULL;
+ 		list_add(&g->link.list, &b->readers);
+ 	}
+@@ -241,10 +243,12 @@
+ 
+ void mr3_read_unlock(struct rwlock_mr3 *l, struct mr3_guard *g)
+ {
+-	struct mr3_bucket *b = g->bucket;
++	struct mr3_bucket *b;
+ 
+-	mr_context();
+-	BUG_ON(g->owner != current || g->link.lock != l);
++	if (WARN_ON_ONCE(mr_bad_context() || g->owner != current ||
++			 g->link.lock != l || g->source.bucket_cpu >= nr_cpu_ids))
++		return;
++	b = mr3_bucket_at(l, g->source.bucket_cpu);
+ 	raw_spin_lock(&b->guard);
+ 	list_del(&g->link.list);
+ 	if (unlikely(g->drain)) {
+--- a/kernel/locking/rwlock_pi.c
++++ b/kernel/locking/rwlock_pi.c
+@@ -120,11 +120,19 @@
+ 	BUILD_BUG_ON(offsetof(rwlock_t, paired.cookie) != 0);
+ 	BUILD_BUG_ON(__alignof__(struct rwlock_pi_pair) < 16);
+ 	BUG_ON((unsigned long)pair & 15);
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++	mr3_init(&pair->backend);
++	atomic_set(&pair->untracked, 0);
++#else
+ 	__rwlock_init_pi(&pair->backend, name, key);
++#endif
+ 	WRITE_ONCE(pair->front.paired.cookie, RWLOCK_PAIR_COOKIE(&pair->front));
+ }
+ EXPORT_SYMBOL(__rwlock_init_paired);
+ 
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++#include "rwlock_paired_mr.h"
++#else
+ static __always_inline rwlock_pi_t *paired_candidate(rwlock_t *lock)
+ {
+ 	/* Check within the front before deriving the backend address. */
+@@ -181,3 +189,4 @@
+ }
+ EXPORT_SYMBOL(paired_write_unlock);
+ #endif
++#endif
+--- /dev/null
++++ b/kernel/locking/rwlock_paired_mr.h
+@@ -0,0 +1,333 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Included by rwlock_pi.c for the paired MR backend. */
++#include <linux/slab.h>
++#include <linux/wait_bit.h>
++
++/*
++ * Only current manipulates the chain. Other tasks see guard through
++ * MR's bucket lock, never next. Keep one idle node iff the list is
++ * otherwise empty. A reader may migrate and unlock in arbitrary order.
++ */
++struct paired_reader {
++	struct mr3_guard guard;
++	struct paired_reader *next;
++};
++
++/*
++ * Global emergency storage, not a per-lock reader limit. Borrow only on
++ * a failed blocking allocation and never put a borrowed node in a cache.
++ * The bit serializes reuse after full MR unlink, including cancellation.
++ */
++static struct paired_reader pair_reserve[8] __aligned(64);
++static unsigned long pair_reserve_map;
++
++static bool pair_borrowed(struct paired_reader *r)
++{
++	return (unsigned long)r - (unsigned long)pair_reserve < sizeof(pair_reserve);
++}
++
++void paired_mr_free_cache(struct task_struct *task)
++{
++	struct paired_reader *r = task->paired_readers;
++
++	/* An active guard is not an idle allocation. A reserve slot is
++	 * never heap memory. Neither may be passed to kfree here.
++	 */
++	if (WARN_ON_ONCE(task->paired_counted ||
++			 (r && (pair_borrowed(r) || r->guard.owner || r->next))))
++		return;
++	kfree(r);
++}
++
++static noinline struct paired_reader *pair_borrow(void)
++{
++	unsigned int i;
++
++	BUILD_BUG_ON(sizeof(struct paired_reader) != 64);
++	BUILD_BUG_ON(ARRAY_SIZE(pair_reserve) > BITS_PER_LONG);
++	for (i = 0; i < ARRAY_SIZE(pair_reserve); i++)
++		if (!test_and_set_bit_lock(i, &pair_reserve_map))
++			return &pair_reserve[i];
++	return NULL;
++}
++
++/* An invalid blocking lock cannot report failure. Returning would let
++ * the caller enter a critical section without exclusion. Restrict this
++ * assertion to the two void acquisition operations.
++ */
++static struct rwlock_pi_pair *pair_require(rwlock_t *l)
++{
++	BUG_ON(!rwlock_pair_valid(l));
++	return container_of(l, struct rwlock_pi_pair, front);
++}
++
++static struct paired_reader *pair_get_reader(void)
++{
++	struct paired_reader *r = current->paired_readers;
++
++	if (r && !r->guard.owner) {
++		current->paired_readers = NULL;
++		return r;
++	}
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
++	if (unlikely(current->paired_fail_alloc)) {
++		current->paired_fail_alloc = false;
++		return NULL;
++	}
++#endif
++	/* No reclaim or waiting for another task to release a record. */
++	return kmalloc(sizeof(*r), GFP_NOWAIT | __GFP_NOWARN);
++}
++
++static void pair_put_reader(struct paired_reader *r)
++{
++	if (unlikely(pair_borrowed(r))) {
++		clear_bit_unlock(r - pair_reserve, &pair_reserve_map);
++		return;
++	}
++	if (current->paired_readers) {
++		kfree(r);
++		return;
++	}
++	r->guard.owner = NULL;
++	r->next = NULL;
++	current->paired_readers = r;
++}
++
++/*
++ * Low memory: serialize admission with the gate instead of touching
++ * the bitmap. A gate owner never admits us after closing. A writer
++ * keeps the gate until both registered and counted readers have left.
++ * These exceptional readers retain exclusion but get no direct PI.
++ */
++static int pair_counted_read(struct rwlock_pi_pair *p, bool interruptible)
++{
++	if (interruptible) {
++		int ret = rt_mutex_lock_interruptible(&p->backend.gate);
++
++		if (ret)
++			return ret;
++	} else {
++		rt_mutex_lock(&p->backend.gate);
++	}
++	current->paired_counted++;
++	atomic_inc(&p->untracked);
++	rt_mutex_unlock(&p->backend.gate);
++	return 0;
++}
++
++enum pair_mode { PAIR_BLOCK, PAIR_SIGNAL, PAIR_TRY };
++
++/* Use errno convention internally, including for the try path. */
++static int pair_read(struct rwlock_pi_pair *p, enum pair_mode mode)
++{
++	struct paired_reader *r;
++	int ret = 0;
++
++	pi_require_context();
++	r = pair_get_reader();
++	if (!r) {
++		if (mode == PAIR_TRY)
++			return -EBUSY;
++		r = pair_borrow();
++		if (!r)
++			return pair_counted_read(p, mode == PAIR_SIGNAL);
++	}
++	if (mode == PAIR_TRY)
++		ret = mr3_read_trylock(&p->backend, &r->guard) ? 0 : -EBUSY;
++	else if (mode == PAIR_SIGNAL)
++		ret = mr3_read_lock_interruptible(&p->backend, &r->guard);
++	else
++		mr3_read_lock(&p->backend, &r->guard);
++
++	if (ret) {
++		pair_put_reader(r);
++		return ret;
++	}
++	r->next = current->paired_readers;
++	current->paired_readers = r;
++	return 0;
++}
++
++void paired_read_lock(rwlock_t *l)
++{
++	struct rwlock_pi_pair *p = pair_require(l);
++	struct paired_reader *r = current->paired_readers;
++
++	/* MR validates context and publishes owner. On a warm, single
++	 * acquisition the task and next pointers need no updates.
++	 */
++	if (likely(r && !r->guard.owner)) {
++		mr3_read_lock(&p->backend, &r->guard);
++		return;
++	}
++	pair_read(p, PAIR_BLOCK);
++}
++EXPORT_SYMBOL(paired_read_lock);
++
++int paired_mr_read_interruptible(struct rwlock_pi_pair *p)
++{
++	if (!p || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	return pair_read(p, PAIR_SIGNAL);
++}
++EXPORT_SYMBOL_GPL(paired_mr_read_interruptible);
++
++int paired_read_trylock(rwlock_t *l)
++{
++	return rwlock_pair_valid(l) && !pi_invalid_context() &&
++	       !pair_read(container_of(l, struct rwlock_pi_pair, front), PAIR_TRY);
++}
++EXPORT_SYMBOL(paired_read_trylock);
++
++static int pair_release_read(struct rwlock_pi_pair *p)
++{
++	struct paired_reader **link = &current->paired_readers, *r;
++	atomic_t *count = &p->untracked;
++	int left;
++
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	r = *link;
++	while (r && r->guard.owner) {
++		if (r->guard.link.lock == &p->backend) {
++			if (unlikely(r->guard.owner != current ||
++				     r->guard.source.bucket_cpu >= nr_cpu_ids))
++				return -EPERM;
++			*link = r->next;
++			mr3_read_unlock(&p->backend, &r->guard);
++			pair_put_reader(r);
++			return 0;
++		}
++		link = &r->next;
++		r = *link;
++	}
++
++	/*
++	 * A task with no fallback reads must never consume somebody
++	 * else's count. The last-resort counter is not an owner list.
++	 * Never touch the object after dropping the last reference.
++	 */
++	if (!current->paired_counted)
++		return -EPERM;
++	left = atomic_dec_if_positive(count);
++	if (left < 0)
++		return -EPERM;
++	current->paired_counted--;
++	if (!left)
++		wake_up_var(count);
++	return 0;
++}
++
++int paired_mr_read_release(struct rwlock_pi_pair *p)
++{
++	if (!p || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	return pair_release_read(p);
++}
++EXPORT_SYMBOL_GPL(paired_mr_read_release);
++
++void paired_read_unlock(rwlock_t *l)
++{
++	struct paired_reader *r;
++	struct rwlock_pi_pair *p;
++
++	if (WARN_ON_ONCE(!rwlock_pair_valid(l)))
++		return;
++	p = container_of(l, struct rwlock_pi_pair, front);
++	r = current->paired_readers;
++	/* The MR fast path checks context before touching the bucket.
++	 * The slow path validates it before making any list changes.
++	 */
++	if (likely(r && r->guard.owner == current && !r->next &&
++		   r->guard.link.lock == &p->backend && !pair_borrowed(r))) {
++		mr3_read_unlock(&p->backend, &r->guard);
++		return;
++	}
++	WARN_ON_ONCE(pair_release_read(p));
++}
++EXPORT_SYMBOL(paired_read_unlock);
++
++static int pair_write(struct rwlock_pi_pair *p, enum pair_mode mode)
++{
++	atomic_t *count = &p->untracked;
++	int ret;
++
++	if (mode == PAIR_TRY) {
++		if (!mr3_write_trylock(&p->backend))
++			return -EBUSY;
++	} else if (mode == PAIR_SIGNAL) {
++		ret = mr3_write_lock_interruptible(&p->backend);
++		if (ret)
++			return ret;
++	} else {
++		mr3_write_lock(&p->backend);
++	}
++
++	if (likely(!atomic_read_acquire(count)))
++		return 0;
++	if (mode == PAIR_BLOCK) {
++		wait_var_event(count, !atomic_read_acquire(count));
++		return 0;
++	}
++	if (mode == PAIR_SIGNAL) {
++		if (!wait_var_event_interruptible(count, !atomic_read_acquire(count)))
++			return 0;
++		ret = -EINTR;
++	} else {
++		ret = -EBUSY;
++	}
++	mr3_write_unlock(&p->backend);
++	return ret;
++}
++
++void paired_write_lock(rwlock_t *l)
++{
++	pair_write(pair_require(l), PAIR_BLOCK);
++}
++EXPORT_SYMBOL(paired_write_lock);
++
++int paired_mr_write_interruptible(struct rwlock_pi_pair *p)
++{
++	if (!p || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	return pair_write(p, PAIR_SIGNAL);
++}
++EXPORT_SYMBOL_GPL(paired_mr_write_interruptible);
++
++int paired_write_trylock(rwlock_t *l)
++{
++	return rwlock_pair_valid(l) && !pi_invalid_context() &&
++	       !pair_write(container_of(l, struct rwlock_pi_pair, front), PAIR_TRY);
++}
++EXPORT_SYMBOL(paired_write_trylock);
++
++static int pair_release_write(struct rwlock_pi_pair *p)
++{
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	if (!mr3_closed(&p->backend) || rt_mutex_owner(&p->backend.gate) != current)
++		return -EPERM;
++	mr3_write_unlock(&p->backend);
++	return 0;
++}
++
++int paired_mr_write_release(struct rwlock_pi_pair *p)
++{
++	if (!p || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	return pair_release_write(p);
++}
++EXPORT_SYMBOL_GPL(paired_mr_write_release);
++
++void paired_write_unlock(rwlock_t *l)
++{
++	if (WARN_ON_ONCE(!rwlock_pair_valid(l)))
++		return;
++	WARN_ON_ONCE(pair_release_write(container_of(l, struct rwlock_pi_pair, front)));
++}
++EXPORT_SYMBOL(paired_write_unlock);

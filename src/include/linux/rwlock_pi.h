@@ -55,4 +55,58 @@ typedef rwlock_t rwlock_pi_t;
 #define pi_read_unlock(lock) read_unlock(lock)
 #define pi_write_unlock(lock) write_unlock(lock)
 #endif
+
+#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+#include <linux/rwlock_mr3.h>
+#endif
+
+/*
+ * Initialize before publication. Never copy a live pair or its front,
+ * switch its mode, or reclaim it while any caller can reach it.
+ * With dispatch disabled the front has native spin semantics.
+ */
+struct rwlock_pi_pair {
+	rwlock_t front;
+#ifdef CONFIG_RWLOCK_PI_PAIRED
+#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+	struct rwlock_mr3 backend;
+	atomic_t untracked;
+#else
+	rwlock_pi_t backend;
+#endif
+} __aligned(16);
+#else
+};
+#endif
+
+#ifdef CONFIG_RWLOCK_PI_PAIRED
+#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+void paired_mr_free_cache(struct task_struct *task);
+int paired_mr_read_interruptible(struct rwlock_pi_pair *pair);
+int paired_mr_read_release(struct rwlock_pi_pair *pair);
+int paired_mr_write_release(struct rwlock_pi_pair *pair);
+int paired_mr_write_interruptible(struct rwlock_pi_pair *pair);
+#define __PAIR_BACKEND(name) { .gate = __RT_MUTEX_INITIALIZER(name.gate), \
+	.writers = ATOMIC_INIT(0), .admission = ATOMIC_LONG_INIT(0) }
+#else
+#define __PAIR_BACKEND(name) __RWLOCK_PI_UNLOCKED(name)
+#endif
+#define __RWLOCK_PAIR_INITIALIZER(name) {				\
+	.front.paired.cookie = RWLOCK_PAIR_COOKIE(&(name).front),	\
+	.backend = __PAIR_BACKEND(name.backend),			\
+}
+
+void __rwlock_init_paired(struct rwlock_pi_pair *pair, const char *name,
+			  struct lock_class_key *key);
+#define rwlock_init_paired(p) do {					\
+	static struct lock_class_key __key;				\
+	BUILD_BUG_ON(!__same_type(*(p), struct rwlock_pi_pair));	\
+	__rwlock_init_paired((p), #p, &__key);				\
+} while (0)
+#else
+#define __RWLOCK_PAIR_INITIALIZER(name) { .front = __RW_LOCK_UNLOCKED(name.front) }
+#define rwlock_init_paired(p) rwlock_init(&(p)->front)
+#endif
+#define DEFINE_PAIRED_RWLOCK(name) \
+	struct rwlock_pi_pair name = __RWLOCK_PAIR_INITIALIZER(name)
 #endif

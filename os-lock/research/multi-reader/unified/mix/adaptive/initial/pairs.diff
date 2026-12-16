@@ -1,0 +1,59 @@
+--- a/mix.c
++++ b/mix.c
+@@ -14,7 +14,8 @@
+ #define N 8
+ #define OPS 5000
+ #define LIMIT 262144
+-#define WINDOW (1000 * NSEC_PER_MSEC)
++static u64 window_ns;
++extern void mr3_budget(unsigned int limit, bool extra, bool local);
+ enum { SINGLE, DIRECT, PAIR, PATHS };
+ 
+ static int order;
+@@ -98,7 +99,7 @@
+ 	nv = current->nvcsw;
+ 	ni = current->nivcsw;
+ 	task_cputime_adjusted(current, &u0, &k0);
+-	while (timed ? ktime_get_ns() - epoch < WINDOW : w->ops < OPS) {
++	while (timed ? ktime_get_ns() - epoch < window_ns : w->ops < OPS) {
+ 		u64 t, held;
+ 
+ 		if (w->ops >= LIMIT) {
+@@ -284,27 +285,19 @@
+ 	readers = 7;
+ 	path = PAIR;
+ 	timed = true;
+-#ifdef TRACE_TAIL
+-	samples = kvcalloc(LIMIT, sizeof(*samples), GFP_KERNEL);
+-	if (!samples)
+-		goto out;
+-	for (i = 0; i < 4; i++) {
+-		static const char * const keys[] = { "short", "spread", "wide", "cap" };
+-		unsigned int index = (order + i) % 4;
+-
+-		ret = trial(keys[index], index);
++	for (i = 0; i < 32; i++) {
++		static const char * const name[] = {
++			"short", "spread", "a128", "local"
++		};
++		static const unsigned int layout[] = { 0, 1, 3, 2 };
++		unsigned int idx = (layout[i % 4] + i / 4 + order) % 4;
++
++		window_ns = ((i / 16 + order) % 2 ? 1000 : 400) * NSEC_PER_MSEC;
++		mr3_budget(idx == 2 ? 128 : 256, idx != 0, idx == 3);
++		ret = trial(name[idx], 0);
+ 		if (ret)
+ 			goto out;
+ 	}
+-#else
+-	for (i = 0; i < 3; i++) {
+-		static const char * const keys[] = { "one", "two", "three" };
+-
+-		ret = trial(keys[i], 0);
+-		if (ret)
+-			goto out;
+-	}
+-#endif
+ 	pr_info("MIX_PASS order=%d\n", order);
+ out:
+ #ifdef TRACE_TAIL

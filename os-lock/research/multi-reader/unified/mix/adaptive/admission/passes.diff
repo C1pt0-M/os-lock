@@ -1,0 +1,148 @@
+Subject: [PATCH] locking: Bound reader bypass for a single queued MR writer
+
+Keep the existing close, bucket registration and PI drain protocol.
+---
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -100,10 +100,51 @@
+ 	return !(flags & MR3_CLOSED);
+ }
+ 
++/*
++ * writers == 0: no announcement. Positive: exact count, strict queue.
++ * Negative: one ordinary writer and -writers optional reader passes.
++ * A second writer discards the remainder. Never refill until count zero.
++ * Claiming a pass neither opens a closed lock nor promises admission.
++ */
++#define MR3_PASSES 8
++
++static void mr3_announce(struct rwlock_mr3 *l, bool interruptible)
++{
++	int old = atomic_read(&l->writers), next;
++	int passes = interruptible || rt_prio(READ_ONCE(current->prio)) ?
++		     0 : MR3_PASSES;
++
++	do {
++		if (!old)
++			next = passes ? -passes : 1;
++		else
++			next = old < 0 ? 2 : old + 1;
++	} while (!atomic_try_cmpxchg(&l->writers, &old, next));
++}
++
++static void mr3_depart(struct rwlock_mr3 *l)
++{
++	int old = atomic_read(&l->writers), next;
++
++	do {
++		next = old <= 1 ? 0 : old - 1;
++	} while (!atomic_try_cmpxchg(&l->writers, &old, next));
++}
++
++/* One attempt under the bucket lock. A losing reader takes the old path. */
++static bool mr3_pass(struct rwlock_mr3 *l, int old)
++{
++	if (old >= 0 || rt_prio(READ_ONCE(current->prio)) || mr3_closed(l))
++		return false;
++	return atomic_try_cmpxchg(&l->writers, &old, old == -1 ? 1 : old + 1);
++}
++
+ static __always_inline bool mr3_admit(struct rwlock_mr3 *l,
+-				      struct mr3_guard *g, bool gate)
++				      struct mr3_guard *g, bool gate,
++				      bool allow)
+ {
+ 	struct mr3_bucket *b;
++	int writers;
+ 	bool ok;
+ 
+ 	/*
+@@ -115,15 +156,13 @@
+ 	b = &raw_cpu_ptr(&mr3_tables)->buckets[hash_ptr(l, MR3_BITS)];
+ 	raw_spin_lock(&b->guard);
+ 	/*
+-	 * A reader handing the gate to another reader must not force
+-	 * unrelated readers to queue too. Defer to the PI queue only for
+-	 * announced writers. A reader already awarded the gate can proceed.
+-	 *
+-	 * This counter is a fairness hint, never exclusion. A racing
+-	 * announcement can be missed. Even then mr3_publish() serializes
+-	 * admission with the writer's close under the bucket protocol.
++	 * Gate winners always proceed. A racing writer may close after
++	 * the claim, in which case the pass is spent without a refund.
++	 * Only mr3_publish() can commit a reader under this bucket lock.
+ 	 */
+-	ok = (gate || !atomic_read(&l->writers)) && mr3_publish(l, b->bit);
++	writers = gate ? 0 : atomic_read(&l->writers);
++	ok = (!writers || (allow && mr3_pass(l, writers))) &&
++	     mr3_publish(l, b->bit);
+ 	BUG_ON(gate && !ok);
+ 	if (ok) {
+ 		g->owner = current;
+@@ -174,7 +213,7 @@
+ 		return false;
+ 	for (i = MR3_READ_RETRIES; mr3_retry(l, i); i--) {
+ 		if (!atomic_read(&l->writers) && !mr3_closed(l) &&
+-		    mr3_admit(l, g, false))
++		    mr3_admit(l, g, false, false))
+ 			return true;
+ 		cpu_relax();
+ 	}
+@@ -196,7 +235,7 @@
+ 	} else {
+ 		rt_mutex_lock(&l->gate);
+ 	}
+-	mr3_admit(l, g, true);
++	mr3_admit(l, g, true, false);
+ 	rt_mutex_unlock(&l->gate);
+ 	return 0;
+ }
+@@ -204,7 +243,7 @@
+ void mr3_read_lock(struct rwlock_mr3 *l, struct mr3_guard *g)
+ {
+ 	mr_context();
+-	if (unlikely(!mr3_admit(l, g, false)))
++	if (unlikely(!mr3_admit(l, g, false, true)))
+ 		mr3_read_slow(l, g, false);
+ }
+ EXPORT_SYMBOL_GPL(mr3_read_lock);
+@@ -212,7 +251,7 @@
+ int mr3_read_lock_interruptible(struct rwlock_mr3 *l, struct mr3_guard *g)
+ {
+ 	mr_context();
+-	if (likely(mr3_admit(l, g, false)))
++	if (likely(mr3_admit(l, g, false, false)))
+ 		return 0;
+ 	return mr3_read_slow(l, g, true);
+ }
+@@ -221,7 +260,7 @@
+ int mr3_read_trylock(struct rwlock_mr3 *l, struct mr3_guard *g)
+ {
+ 	mr_context();
+-	return mr3_admit(l, g, false);
++	return mr3_admit(l, g, false, false);
+ }
+ EXPORT_SYMBOL_GPL(mr3_read_trylock);
+ 
+@@ -521,18 +560,18 @@
+ 		goto drain;
+ 	}
+ 
+-	atomic_inc(&l->writers);
++	mr3_announce(l, interruptible);
+ 	if (interruptible) {
+ 		ret = rt_mutex_lock_interruptible(&l->gate);
+ 		if (ret) {
+-			atomic_dec(&l->writers);
++			mr3_depart(l);
+ 			return ret;
+ 		}
+ 	} else {
+ 		rt_mutex_lock(&l->gate);
+ 	}
+ 	snapshot = mr3_close(l);
+-	atomic_dec(&l->writers);
++	mr3_depart(l);
+ drain:
+ 	return snapshot ? mr3_drain_slow(l, interruptible, snapshot) : 0;
+ }

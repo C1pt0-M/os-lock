@@ -1,0 +1,135 @@
+--- a/join_test.c
++++ b/join_test.c
+@@ -22,7 +22,7 @@
+ 	int rc;
+ };
+ static struct peer peers[NR];
+-static struct rwlock_mr3 a, b;
++static struct rwlock_pi_pair a, b;
+ static struct rwlock_pi_pair pair;
+ static struct rw_semaphore sem;
+ static struct mutex tail;
+@@ -45,8 +45,7 @@
+ {
+ 	struct peer *t = arg;
+ 	int id = t - peers;
+-	struct mr3_guard ga, gb;
+-	struct rwlock_mr3 *lock;
++	struct rwlock_pi_pair *lock;
+ 
+ 	if (id >= WB)
+ 		allow_signal(SIGKILL);
+@@ -78,35 +77,35 @@
+ 		write_unlock(&pair);
+ 		break;
+ 	case R:
+-		mr3_read_lock(&a, &ga);
+-		mr3_read_lock(&b, &gb);
++		read_lock(&a);
++		read_lock(&b.front);
+ 		complete(&t->ready);
+ 		read_lock(&pair.front);
+ 		read_unlock(&pair.front);
+-		mr3_read_unlock(&b, &gb);
+-		mr3_read_unlock(&a, &ga);
++		read_unlock(&a.front);
++		read_unlock(&b);
+ 		break;
+ 	case RA:
+ 	case RB:
+ 		lock = id == RA ? &a : &b;
+-		mr3_read_lock(lock, &ga);
++		read_lock(&lock->front);
+ 		complete(&t->ready);
+ 		wait_for_completion(&t->drop);
+-		mr3_read_unlock(lock, &ga);
++		read_unlock(lock);
+ 		break;
+ 	case WB:
+ 	case WA:
+ 		lock = id == WA ? &a : &b;
+ 		complete(&t->ready);
+-		t->rc = mr3_write_lock_interruptible(lock);
++		t->rc = paired_mr_write_interruptible(lock);
+ 		if (!t->rc)
+-			mr3_write_unlock(lock);
++			write_unlock(lock);
+ 		break;
+ 	case H:
+ 		complete(&t->ready);
+-		t->rc = mr3_read_lock_interruptible(&a, &ga);
++		t->rc = paired_mr_read_interruptible(&a);
+ 		if (!t->rc)
+-			mr3_read_unlock(&a, &ga);
++			read_unlock(&a);
+ 		break;
+ 	}
+ 	if (id >= WB)
+@@ -171,7 +170,7 @@
+ 	int ar = pa < 0 ? 120 : pa, br = pb < 0 ? 120 : pb;
+ 	int best = min(ar, br);
+ 
+-	return draining(&a, WA, pa) && draining(&b, WB, pb) &&
++	return draining(&a.backend, WA, pa) && draining(&b.backend, WB, pb) &&
+ 		(pa != 49 || (BLOCK(H) && TOP(WA) == TASK(H))) &&
+ 		(pa != 120 || !TOP(WA)) &&
+ 		BLOCK(R) && TOP(X) == TASK(R) && BLOCK(X) && TOP(Y) == TASK(X) &&
+@@ -207,8 +206,8 @@
+ 	complete(&peers[RB].drop);
+ 	WAIT(RA, done);
+ 	WAIT(RB, done);
+-	CHECK(READ_ONCE(a.pending) == 1 && READ_ONCE(b.pending) == 1);
+-	CHECK(mr3_closed(&a) && mr3_closed(&b));
++	CHECK(READ_ONCE(a.backend.pending) == 1 && READ_ONCE(b.backend.pending) == 1);
++	CHECK(mr3_closed(&a.backend) && mr3_closed(&b.backend));
+ 	CHECK(!completion_done(&peers[WA].done) && !completion_done(&peers[WB].done));
+ 	CHECK(BLOCK(H) && TOP(WA) == TASK(H) && P(WA) == 49);
+ 	CHECK(P(R) == 49 && P(X) == 49 && P(Y) == 49 && P(Z) == 49);
+@@ -220,7 +219,7 @@
+ 		WAIT(i, done);
+ 		CHECK(!peers[i].rc);
+ 	}
+-	CHECK(!a.pending && !b.pending && !mr3_closed(&a) && !mr3_closed(&b));
++	CHECK(!a.backend.pending && !b.backend.pending && !mr3_closed(&a.backend) && !mr3_closed(&b.backend));
+ 	pr_info("JOIN %d release handoff pending=1,1 acquired=3\n", wb_prio);
+ 	return 0;
+ }
+@@ -270,8 +269,8 @@
+ 		init_completion(&peers[i].drop);
+ 		init_completion(&peers[i].done);
+ 	}
+-	mr3_init(&a);
+-	mr3_init(&b);
++	rwlock_init_paired(&a);
++	rwlock_init_paired(&b);
+ 	rwlock_init_paired(&pair);
+ 	init_rwsem_pi(&sem);
+ 	mutex_init_pi(&tail);
+@@ -287,11 +286,13 @@
+ 	if (ret)
+ 		return ret;
+ 	CHECK(!atomic_read(&bad));
+-	CHECK(!atomic_read(&a.writers) && !atomic_read(&b.writers));
+-	CHECK(mr3_write_trylock(&a));
+-	mr3_write_unlock(&a);
+-	CHECK(mr3_write_trylock(&b));
+-	mr3_write_unlock(&b);
++	CHECK(!atomic_read(&a.untracked) && !atomic_read(&b.untracked) &&
++	      !atomic_read(&pair.untracked));
++	CHECK(!atomic_read(&a.backend.writers) && !atomic_read(&b.backend.writers));
++	CHECK(write_trylock(&a));
++	write_unlock(&a);
++	CHECK(write_trylock(&b));
++	write_unlock(&b);
+ 	CHECK(read_trylock(&pair));
+ 	read_unlock(&pair);
+ 	CHECK(write_trylock(&pair.front));
+@@ -313,7 +314,7 @@
+ 	if (!rounds || rounds > 100)
+ 		return -EINVAL;
+ 	pr_info("JOIN_SIZE native=%zu backend=%zu pair=%zu mr=%zu guard=%zu\n",
+-		sizeof(rwlock_t), sizeof(rwlock_pi_t), sizeof(pair), sizeof(a),
++		sizeof(rwlock_t), sizeof(rwlock_pi_t), sizeof(pair), sizeof(a.backend),
+ 		sizeof(struct mr3_guard));
+ 	for (i = 0; i < rounds; i++)
+ 		for (j = 0; j < ARRAY_SIZE(prios); j++)

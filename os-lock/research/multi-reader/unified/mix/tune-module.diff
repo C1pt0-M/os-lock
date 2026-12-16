@@ -1,0 +1,41 @@
+--- a/mix.c
++++ b/mix.c
+@@ -224,11 +224,11 @@
+ 	for (i = 0; i < PATHS; i++) {
+ 		path = (order + i) % PATHS;
+ 		timed = false;
+-		ret = trial(names[path], 256, 0);
++		ret = trial(names[path], 256, 256);
+ 		if (ret)
+ 			goto out;
+ 		timed = true;
+-		ret = trial(names[path], 256, 0);
++		ret = trial(names[path], 256, 256);
+ 		if (ret)
+ 			goto out;
+ 	}
+@@ -238,9 +238,9 @@
+ 			const char *key;
+ 			unsigned int rb, db;
+ 		} tests[] = {
+-			{ "queue", 0, 0 }, { "short", 16, 0 },
+-			{ "long", 1024, 0 }, { "dr16", 256, 16 },
+-			{ "dr64", 256, 64 }, { "dr256", 256, 256 },
++			{ "r0", 0, 256 }, { "r16", 16, 256 },
++			{ "r0w512", 0, 512 }, { "r16w512", 16, 512 },
++			{ "r0w1024", 0, 1024 }, { "r16w1024", 16, 1024 },
+ 		};
+ 
+ 		path = PAIR;
+@@ -248,6 +248,11 @@
+ 		for (i = 0; i < ARRAY_SIZE(tests); ++i) {
+ 			int j = (i + 2 * order) % ARRAY_SIZE(tests);
+ 
++			timed = false;
++			ret = trial(tests[j].key, tests[j].rb, tests[j].db);
++			if (ret)
++				goto out;
++			timed = true;
+ 			ret = trial(tests[j].key, tests[j].rb, tests[j].db);
+ 			if (ret)
+ 				goto out;

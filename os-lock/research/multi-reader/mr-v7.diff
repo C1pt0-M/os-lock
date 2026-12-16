@@ -1,0 +1,852 @@
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -640,6 +640,14 @@
+ 	struct wake_q_node *next;
+ };
+ 
++#ifdef CONFIG_RWLOCK_PI_MULTI
++/* One link per live read slot, sorted by priority under task->pi_lock. */
++struct rw_mr_source {
++	struct rw_mr_source *next;
++	int prio;
++};
++#endif
++
+ struct task_struct {
+ #ifdef CONFIG_THREAD_INFO_IN_TASK
+ 	/*
+@@ -1018,6 +1026,10 @@
+ #ifdef CONFIG_RT_MUTEXES
+ 	/* PI waiters blocked on a rt_mutex held by this task: */
+ 	struct rb_root_cached		pi_waiters;
++#ifdef CONFIG_RWLOCK_PI_MULTI
++	struct rw_mr_source		*mr_sources;
++	struct irq_work			*mr_notify;
++#endif
+ 	/* Updated under owner's pi_lock and rq lock */
+ 	struct task_struct		*pi_top_task;
+ 	/* Deadlock detection and priority inheritance handling: */
+--- a/include/trace/events/sched.h
++++ b/include/trace/events/sched.h
+@@ -524,6 +524,12 @@
+  * Tracepoint for showing priority inheritance modifying a tasks
+  * priority.
+  */
++#ifdef CONFIG_RWLOCK_PI_MULTI
++#define __mr_trace_prio(p, prio_) ((p)->mr_sources ? \
++		min((p)->mr_sources->prio, (prio_)) : (prio_))
++#else
++#define __mr_trace_prio(p, prio_) (prio_)
++#endif
+ TRACE_EVENT(sched_pi_setprio,
+ 
+ 	TP_PROTO(struct task_struct *tsk, struct task_struct *pi_task),
+@@ -541,9 +547,9 @@
+ 		memcpy(__entry->comm, tsk->comm, TASK_COMM_LEN);
+ 		__entry->pid		= tsk->pid;
+ 		__entry->oldprio	= tsk->prio;
+-		__entry->newprio	= pi_task ?
++		__entry->newprio = __mr_trace_prio(tsk, pi_task ?
+ 				min(tsk->normal_prio, pi_task->prio) :
+-				tsk->normal_prio;
++				tsk->normal_prio);
+ 		/* XXX SCHED_DEADLINE bits missing */
+ 	),
+ 
+@@ -552,6 +558,7 @@
+ 			__entry->oldprio, __entry->newprio)
+ );
+ 
++#undef __mr_trace_prio
+ #ifdef CONFIG_DETECT_HUNG_TASK
+ TRACE_EVENT(sched_process_hang,
+ 	TP_PROTO(struct task_struct *tsk),
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -1667,6 +1667,10 @@
+ 	raw_spin_lock_init(&p->pi_lock);
+ #ifdef CONFIG_RT_MUTEXES
+ 	p->pi_waiters = RB_ROOT_CACHED;
++#ifdef CONFIG_RWLOCK_PI_MULTI
++	p->mr_sources = NULL;
++	p->mr_notify = NULL;
++#endif
+ 	p->pi_top_task = NULL;
+ 	p->pi_blocked_on = NULL;
+ #endif
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -11,6 +11,7 @@
+ #undef CREATE_TRACE_POINTS
+ 
+ #include "sched.h"
++#include <linux/irq_work.h>
+ 
+ #include <linux/nospec.h>
+ 
+@@ -4842,12 +4843,28 @@
+ 		p->sched_class = &fair_sched_class;
+ 
+ 	p->prio = prio;
++#ifdef CONFIG_RWLOCK_PI_MULTI
++	/* One shot. Never take a waitqueue lock under pi_lock or rq->lock. */
++	if (unlikely(p->mr_notify)) {
++		struct irq_work *notify = p->mr_notify;
++
++		lockdep_assert_held(&p->pi_lock);
++		WRITE_ONCE(p->mr_notify, NULL);
++		irq_work_queue(notify);
++	}
++#endif
+ }
+ 
+ #ifdef CONFIG_RT_MUTEXES
+ 
+-static inline int __rt_effective_prio(struct task_struct *pi_task, int prio)
+-{
++static inline int __rt_effective_prio(struct task_struct *p,
++				      struct task_struct *pi_task, int prio)
++{
++#ifdef CONFIG_RWLOCK_PI_MULTI
++	lockdep_assert_held(&p->pi_lock);
++	if (unlikely(p->mr_sources))
++		prio = min(prio, p->mr_sources->prio);
++#endif
+ 	if (pi_task)
+ 		prio = min(prio, pi_task->prio);
+ 
+@@ -4858,7 +4875,7 @@
+ {
+ 	struct task_struct *pi_task = rt_mutex_get_top_task(p);
+ 
+-	return __rt_effective_prio(pi_task, prio);
++	return __rt_effective_prio(p, pi_task, prio);
+ }
+ 
+ /*
+@@ -4881,7 +4898,7 @@
+ 	struct rq *rq;
+ 
+ 	/* XXX used to be waiter->prio, not waiter->task->prio */
+-	prio = __rt_effective_prio(pi_task, p->normal_prio);
++	prio = __rt_effective_prio(p, pi_task, p->normal_prio);
+ 
+ 	/*
+ 	 * If nothing changed; bail early.
+--- a/kernel/locking/rtmutex.c
++++ b/kernel/locking/rtmutex.c
+@@ -398,6 +398,14 @@
+ 	else if (p->prio > old_prio)
+ 		lock_pi_stats_inc(LOCK_PI_STAT_DEBOOST);
+ }
++
++#ifdef CONFIG_RWLOCK_PI_MULTI
++/* Caller holds p->pi_lock. A real RT waiter, if any, remains pi_top_task. */
++void rt_mutex_mr_recompute(struct task_struct *p)
++{
++	rt_mutex_adjust_prio(p);
++}
++#endif
+ 
+ /*
+  * Deadlock detection is conditional:
+--- a/kernel/locking/rtmutex_common.h
++++ b/kernel/locking/rtmutex_common.h
+@@ -143,6 +143,9 @@
+ extern void rt_mutex_init_proxy_locked(struct rt_mutex *lock,
+ 				       struct task_struct *proxy_owner);
+ extern void rt_mutex_proxy_unlock(struct rt_mutex *lock);
++#ifdef CONFIG_RWLOCK_PI_MULTI
++void rt_mutex_mr_recompute(struct task_struct *p);
++#endif
+ extern void rt_mutex_init_waiter(struct rt_mutex_waiter *waiter);
+ extern int __rt_mutex_start_proxy_lock(struct rt_mutex *lock,
+ 				     struct rt_mutex_waiter *waiter,
+--- a/kernel/Kconfig.locks
++++ b/kernel/Kconfig.locks
+@@ -270,6 +270,17 @@
+ 	  Without this option the type and six operations map to native rwlock_t;
+ 	  callers must also obey native non-sleeping critical-section rules.
+ 
++config RWLOCK_PI_MULTI
++	bool "Experimental reader donation for sleepable task locks"
++	depends on X86_64 && SMP && IRQ_WORK && RWLOCK_PI
++	default n
++	help
++	  Enable a separate, caller-tracked reader API. A blocked writer
++	  can donate a fixed real-time priority to active readers. Use only
++	  in sleepable task context with same-task unlock, no recursion,
++	  upgrades or circular dependencies. No deadline budget transfer.
++	  Changes task_struct. Rebuild all modules. Say N for the base demo.
++
+ config LOCK_PI_STATS
+ 	bool "Runtime statistics for opt-in PI locks (/proc/lock_pi_stats)"
+ 	default n
+--- a/kernel/locking/Makefile
++++ b/kernel/locking/Makefile
+@@ -38,4 +38,5 @@
+ endif
+ 
+ obj-$(CONFIG_RWLOCK_PI) += rwlock_pi.o
++obj-$(CONFIG_RWLOCK_PI_MULTI) += rwlock_mr3.o
+ obj-$(CONFIG_LOCK_PI_STATS) += lock_pi_stats.o
+--- /dev/null
++++ b/include/linux/rwlock_mr3.h
+@@ -0,0 +1,53 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_RWLOCK_MR3_H
++#define _LINUX_RWLOCK_MR3_H
++#include <linux/sched.h>
++#include <linux/rtmutex.h>
++#include <linux/wait.h>
++#ifdef CONFIG_RWLOCK_PI_MULTI
++struct mr3_bucket;
++
++struct rwlock_mr3 {
++	struct rt_mutex gate;
++	unsigned int pending;
++	atomic_t writers;	/* blocking writers not yet closed or cancelled */
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	u16 visits;	/* bucket visits in most recent gate-owned writer attempt */
++#endif
++	atomic_long_t admission;
++};
++
++#define MR3_CLOSED BIT(BITS_PER_LONG - 1)
++#define MR3_SLOTS (BITS_PER_LONG - 1)
++
++static inline bool mr3_closed(struct rwlock_mr3 *l)
++{
++	return atomic_long_read(&l->admission) & MR3_CLOSED;
++}
++
++struct mr3_link {
++	struct list_head list;
++	struct rwlock_mr3 *lock;
++};
++
++/* One stable, caller-owned guard per acquisition, through same-task unlock. */
++struct mr3_guard {
++	struct mr3_link link;
++	struct task_struct *owner;
++	struct mr3_bucket *bucket;
++	struct rw_mr_source source;
++	wait_queue_head_t *drain;	/* bucket-locked, NULL until enrolled */
++};
++
++void mr3_init(struct rwlock_mr3 *l);
++void mr3_read_lock(struct rwlock_mr3 *l, struct mr3_guard *g);
++int mr3_read_trylock(struct rwlock_mr3 *l, struct mr3_guard *g);
++int mr3_read_lock_interruptible(struct rwlock_mr3 *l, struct mr3_guard *g);
++void mr3_read_unlock(struct rwlock_mr3 *l, struct mr3_guard *g);
++void mr3_write_lock(struct rwlock_mr3 *l);
++int mr3_write_lock_interruptible(struct rwlock_mr3 *l);
++int mr3_write_trylock(struct rwlock_mr3 *l);
++void mr3_write_unlock(struct rwlock_mr3 *l);
++unsigned int mr3_registry_bytes(void);
++#endif
++#endif
+--- /dev/null
++++ b/kernel/locking/rwlock_mr3.c
+@@ -0,0 +1,537 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Per-CPU hashed registry. Only first touches update the shared bitmap. */
++#include <linux/module.h>
++#include <linux/init.h>
++#include <linux/irq_work.h>
++#include <linux/hash.h>
++#include <linux/percpu.h>
++#include <linux/rwlock_mr3.h>
++#include <linux/sched/rt.h>
++#include <linux/sched/task.h>
++#include <linux/sched/debug.h>
++#include "rtmutex_common.h"
++#include "rwlock_mr_common.h"
++
++#define MR3_BITS 3
++#define MR3_BATCH 8
++#define MR3_RETRIES 256
++
++struct mr3_bucket {
++	raw_spinlock_t guard;
++	struct list_head readers;
++	unsigned long bit;	/* immutable CPU hint, in bucket padding */
++} ____cacheline_aligned_in_smp;
++
++struct mr3_table {
++	struct mr3_bucket buckets[1 << MR3_BITS];
++};
++
++static DEFINE_PER_CPU_ALIGNED(struct mr3_table, mr3_tables);
++
++static int __init mr3_setup(void)
++{
++	int cpu, i;
++
++	for_each_possible_cpu(cpu) {
++		struct mr3_table *t = per_cpu_ptr(&mr3_tables, cpu);
++
++		for (i = 0; i < ARRAY_SIZE(t->buckets); i++) {
++			raw_spin_lock_init(&t->buckets[i].guard);
++			INIT_LIST_HEAD(&t->buckets[i].readers);
++			t->buckets[i].bit = BIT(cpu % MR3_SLOTS);
++		}
++	}
++	return 0;
++}
++early_initcall(mr3_setup);
++
++unsigned int mr3_registry_bytes(void)
++{
++	return sizeof(struct mr3_table);
++}
++EXPORT_SYMBOL_GPL(mr3_registry_bytes);
++
++void mr3_init(struct rwlock_mr3 *l)
++{
++	rt_mutex_init(&l->gate);
++	atomic_set(&l->writers, 0);
++	l->pending = 0;
++	atomic_long_set(&l->admission, 0);
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	l->visits = 0;
++#endif
++}
++EXPORT_SYMBOL_GPL(mr3_init);
++
++static struct mr3_bucket *mr3_bucket_at(struct rwlock_mr3 *l, int cpu)
++{
++	return &per_cpu_ptr(&mr3_tables, cpu)->buckets[hash_ptr(l, MR3_BITS)];
++}
++
++/*
++ * One word combines the closed flag with conservative CPU hints.
++ * First touch must serialize with the writer's xchg. A separate test
++ * and set would let a writer miss an in-flight registration.
++ *
++ * Once set, a bit is sticky until a successful writer. A reader seeing
++ * it under the bucket lock can skip the RMW: a closing writer must take
++ * that bucket before entering its critical section. Reopen on failure
++ * restores the whole snapshot, including buckets not yet examined.
++ */
++static __always_inline bool mr3_publish(struct rwlock_mr3 *l, unsigned long bit)
++{
++	unsigned long flags = atomic_long_read_acquire(&l->admission);
++
++	if (unlikely(flags & MR3_CLOSED))
++		return false;
++	if (likely(flags & bit))
++		return true;
++
++	/*
++	 * A losing OR may mark a closed word. It cannot admit a reader.
++	 * Reopen overwrites such marks; the real snapshot lives on stack.
++	 */
++	flags = atomic_long_fetch_or_acquire(bit, &l->admission);
++	return !(flags & MR3_CLOSED);
++}
++
++static __always_inline bool mr3_admit(struct rwlock_mr3 *l,
++				      struct mr3_guard *g, bool gate)
++{
++	struct mr3_bucket *b;
++	bool ok;
++
++	/*
++	 * CPU selection is a locality hint, not a pin. Every possible
++	 * CPU's static buckets survive hotplug and allow remote access.
++	 * Migration before locking is safe: publish the selected bucket's
++	 * bit, and keep that same bucket until unlock.
++	 */
++	b = &raw_cpu_ptr(&mr3_tables)->buckets[hash_ptr(l, MR3_BITS)];
++	raw_spin_lock(&b->guard);
++	/*
++	 * A reader handing the gate to another reader must not force
++	 * unrelated readers to queue too. Defer to the PI queue only for
++	 * announced writers. A reader already awarded the gate can proceed.
++	 *
++	 * This counter is a fairness hint, never exclusion. A racing
++	 * announcement can be missed. Even then mr3_publish() serializes
++	 * admission with the writer's close under the bucket protocol.
++	 */
++	ok = (gate || !atomic_read(&l->writers)) && mr3_publish(l, b->bit);
++	BUG_ON(gate && !ok);
++	if (ok) {
++		g->owner = current;
++		g->link.lock = l;
++		g->bucket = b;
++		g->drain = NULL;
++		list_add(&g->link.list, &b->readers);
++	}
++	raw_spin_unlock(&b->guard);
++	return ok;
++}
++
++/*
++ * No bucket lock is held while polling. Check effective priority and
++ * rescheduling on every pass. Periodically stop for a sleeping owner,
++ * including a writer parked in drain. The sample is only a hint: RCU
++ * protects the task and we never keep its address across iterations.
++ * With two announced writers, prefer joining the PI queue right away.
++ */
++static __always_inline bool mr3_retry(struct rwlock_mr3 *l, unsigned int left)
++{
++#ifdef CONFIG_SMP
++	if (!left || need_resched() || rt_prio(READ_ONCE(current->prio)))
++		return false;
++	if (!(left & 15)) {
++		struct task_struct *owner;
++		bool running;
++
++		rcu_read_lock();
++		owner = rt_mutex_owner(&l->gate);
++		running = !owner || READ_ONCE(owner->on_cpu);
++		rcu_read_unlock();
++		if (!running)
++			return false;
++	}
++	return true;
++#else
++	return false;
++#endif
++}
++
++static bool mr3_retry_read(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	unsigned int i;
++
++	if (!MR3_RETRIES || num_online_cpus() < 2 ||
++	    atomic_read(&l->writers) >= 2)
++		return false;
++	for (i = MR3_RETRIES; mr3_retry(l, i); i--) {
++		if (!atomic_read(&l->writers) && !mr3_closed(l) &&
++		    mr3_admit(l, g, false))
++			return true;
++		cpu_relax();
++	}
++	return false;
++}
++
++/* Share the infrequent gate path without duplicating it in each caller. */
++static noinline int mr3_read_slow(struct rwlock_mr3 *l, struct mr3_guard *g,
++				 bool interruptible)
++{
++	int ret;
++
++	if (!interruptible && mr3_retry_read(l, g))
++		return 0;
++	if (interruptible) {
++		ret = rt_mutex_lock_interruptible(&l->gate);
++		if (ret)
++			return ret;
++	} else {
++		rt_mutex_lock(&l->gate);
++	}
++	mr3_admit(l, g, true);
++	rt_mutex_unlock(&l->gate);
++	return 0;
++}
++
++void mr3_read_lock(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	mr_context();
++	if (unlikely(!mr3_admit(l, g, false)))
++		mr3_read_slow(l, g, false);
++}
++EXPORT_SYMBOL_GPL(mr3_read_lock);
++
++int mr3_read_lock_interruptible(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	mr_context();
++	if (likely(mr3_admit(l, g, false)))
++		return 0;
++	return mr3_read_slow(l, g, true);
++}
++EXPORT_SYMBOL_GPL(mr3_read_lock_interruptible);
++
++int mr3_read_trylock(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	mr_context();
++	return mr3_admit(l, g, false);
++}
++EXPORT_SYMBOL_GPL(mr3_read_trylock);
++
++/*
++ * Only enrolled readers hold a pointer to the gate owner's stack queue.
++ * Under the bucket lock, drop the pointer before decrementing pending.
++ * The writer synchronizes with the last wake under q->lock. Do not touch
++ * the queue or the lock object after releasing q->lock.
++ */
++static void mr3_unenroll(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	wait_queue_head_t *q = g->drain;
++
++	g->drain = NULL;
++	spin_lock(&q->lock);
++	BUG_ON(!l->pending);
++	WRITE_ONCE(l->pending, l->pending - 1);
++	if (!l->pending)
++		wake_up_locked(q);
++	spin_unlock(&q->lock);
++}
++
++void mr3_read_unlock(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	struct mr3_bucket *b = g->bucket;
++
++	mr_context();
++	BUG_ON(g->owner != current || g->link.lock != l);
++	raw_spin_lock(&b->guard);
++	list_del(&g->link.list);
++	if (unlikely(g->drain)) {
++		local_irq_disable();
++		mr_set(current, &g->source, MAX_PRIO);
++		mr3_unenroll(l, g);
++		local_irq_enable();
++	}
++	g->owner = NULL;
++	raw_spin_unlock(&b->guard);
++}
++EXPORT_SYMBOL_GPL(mr3_read_unlock);
++
++enum mr3_op { MR3_UPDATE, MR3_CANCEL, MR3_PROBE };
++
++/*
++ * A stack cursor survives while the bucket is dropped for chain walks.
++ * It is not a guard (lock == NULL). Other locks may insert at the head
++ * or delete anywhere; no pointer to an unpinned reader escapes the bucket.
++ * Process at most MR3_BATCH real records per pass, skipping other cursors.
++ */
++static bool mr3_visit(struct rwlock_mr3 *l, struct mr3_bucket *b,
++		      int prio, enum mr3_op op, wait_queue_head_t *q)
++{
++	struct mr3_link cursor = { .lock = NULL };
++	struct task_struct *targets[MR3_BATCH];
++	bool done, found = false;
++
++	/* The empty case still synchronizes with admission and release.
++	 * There is no PI work or IRQ-side user of the bucket itself.
++	 */
++	raw_spin_lock(&b->guard);
++	if (list_empty(&b->readers)) {
++		raw_spin_unlock(&b->guard);
++		return false;
++	}
++	local_irq_disable();
++	list_add(&cursor.list, &b->readers);
++	do {
++		struct list_head *pos = cursor.list.next;
++		int n = 0, left = MR3_BATCH, i;
++
++		while (pos != &b->readers && left) {
++			struct mr3_link *link = list_entry(pos, struct mr3_link, list);
++			struct mr3_guard *g;
++
++			pos = pos->next;
++			if (!link->lock)
++				continue;
++			left--;
++			if (link->lock != l)
++				continue;
++			found = true;
++			if (op == MR3_PROBE)
++				break;
++
++			g = container_of(link, struct mr3_guard, link);
++			if (!g->drain) {
++				/* No PI source is live until the first update. */
++				if (op == MR3_CANCEL)
++					continue;
++				g->source.prio = MAX_PRIO;
++				g->source.next = NULL;
++				spin_lock(&q->lock);
++				WRITE_ONCE(l->pending, l->pending + 1);
++				spin_unlock(&q->lock);
++				g->drain = q;
++			}
++			if (mr_set(g->owner, &g->source, prio))
++				targets[n++] = get_task_struct(g->owner);
++			if (op == MR3_CANCEL)
++				mr3_unenroll(l, g);
++		}
++		done = pos == &b->readers || (op == MR3_PROBE && found);
++		list_del(&cursor.list);
++		if (!done)
++			list_add_tail(&cursor.list, pos);
++		raw_spin_unlock_irq(&b->guard);
++
++		for (i = 0; i < n; i++) {
++			rt_mutex_adjust_pi(targets[i]);
++			put_task_struct(targets[i]);
++		}
++		if (!done)
++			raw_spin_lock_irq(&b->guard);
++	} while (!done);
++	return found;
++}
++
++/*
++ * A bit indexes a residue class, never a CPU online mask. A migrated
++ * reader can still be linked on a CPU that went offline. Visit all
++ * possible aliases. Drop a class from later passes only if empty.
++ */
++static bool mr3_scan(struct rwlock_mr3 *l, int prio, enum mr3_op op,
++		     unsigned long *candidates, wait_queue_head_t *q)
++{
++	unsigned long left = *candidates, live = 0;
++
++	if (op == MR3_CANCEL || prio < 0 || prio >= MAX_RT_PRIO)
++		prio = MAX_PRIO;
++	while (left) {
++		unsigned int bit = __ffs(left), cpu;
++
++		left &= left - 1;
++		for (cpu = bit; cpu < nr_cpu_ids; cpu += MR3_SLOTS) {
++			if (!cpu_possible(cpu))
++				continue;
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++			WRITE_ONCE(l->visits, l->visits + 1);
++#endif
++			if (!mr3_visit(l, mr3_bucket_at(l, cpu), prio, op, q))
++				continue;
++			if (op == MR3_PROBE)
++				return true;
++			live |= BIT(bit);
++		}
++	}
++	*candidates = live;
++	return live != 0;
++}
++
++static int mr3_wait(struct rwlock_mr3 *l, int sampled, bool interruptible,
++		    wait_queue_head_t *q)
++{
++	struct mr_notice notice = { .queue = q };
++	int ret = 0;
++
++	init_irq_work(&notice.work, mr_notify);
++	raw_spin_lock_irq(&current->pi_lock);
++	if (current->prio != sampled) {
++		raw_spin_unlock_irq(&current->pi_lock);
++		return 0;
++	}
++	WRITE_ONCE(current->mr_notify, &notice.work);
++	raw_spin_unlock_irq(&current->pi_lock);
++	if (interruptible)
++		ret = wait_event_interruptible(*q,
++				!READ_ONCE(l->pending) || !READ_ONCE(current->mr_notify));
++	else
++		wait_event(*q,
++			   !READ_ONCE(l->pending) || !READ_ONCE(current->mr_notify));
++	raw_spin_lock_irq(&current->pi_lock);
++	WRITE_ONCE(current->mr_notify, NULL);
++	raw_spin_unlock_irq(&current->pi_lock);
++	irq_work_sync(&notice.work);
++	return ret;
++}
++
++static unsigned long mr3_close(struct rwlock_mr3 *l)
++{
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	WRITE_ONCE(l->visits, 0);
++#endif
++	return atomic_long_xchg(&l->admission, MR3_CLOSED);
++}
++
++static void mr3_open(struct rwlock_mr3 *l, unsigned long hints)
++{
++	atomic_long_set_release(&l->admission, hints);
++	rt_mutex_unlock(&l->gate);
++}
++
++/* Serialize with an enrolled reader finishing its last wake. */
++static bool mr3_empty(struct rwlock_mr3 *l, wait_queue_head_t *q)
++{
++	bool empty;
++
++	spin_lock_irq(&q->lock);
++	empty = !l->pending;
++	spin_unlock_irq(&q->lock);
++	return empty;
++}
++
++/*
++ * One queue per drain, never published on an empty snapshot. A scan
++ * returning no match acquired every remaining bucket, so all previously
++ * enrolled guards have completed unenroll. Otherwise pair with the final
++ * reader through mr3_empty(). mr3_wait() joins the IRQ work before return.
++ */
++static int mr3_drain_slow(struct rwlock_mr3 *l, bool interruptible,
++			  unsigned long snapshot)
++{
++	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(changed);
++	unsigned long candidates = snapshot;
++
++	while (candidates) {
++		int prio = READ_ONCE(current->prio);
++
++		if (!mr3_scan(l, prio, MR3_UPDATE, &candidates, &changed) ||
++		    mr3_empty(l, &changed))
++			break;
++		if (mr3_wait(l, prio, interruptible, &changed)) {
++			mr3_scan(l, MAX_PRIO, MR3_CANCEL, &candidates,
++				 &changed);
++			BUG_ON(!mr3_empty(l, &changed));
++			mr3_open(l, snapshot);
++			return -EINTR;
++		}
++		/* No new readers can enter. No full rescan on final wake. */
++		if (mr3_empty(l, &changed))
++			break;
++	}
++	return 0;
++}
++
++static bool mr3_retry_write(struct rwlock_mr3 *l)
++{
++	unsigned int i;
++
++	if (!MR3_RETRIES || num_online_cpus() < 2 ||
++	    atomic_read(&l->writers) >= 2)
++		return false;
++	for (i = MR3_RETRIES; mr3_retry(l, i); i--) {
++		if (!atomic_read(&l->writers) && !rt_mutex_is_locked(&l->gate) &&
++		    rt_mutex_trylock(&l->gate))
++			return true;
++		cpu_relax();
++	}
++	return false;
++}
++
++/*
++ * Only writers about to block need to announce. A direct gate winner
++ * closes exactly as a try-writer does. Readers that beat close are in
++ * its snapshot and must be drained. Never drop another writer's count.
++ */
++static int mr3_write_acquire(struct rwlock_mr3 *l, bool interruptible)
++{
++	unsigned long snapshot;
++	int ret;
++
++	mr_context();
++	if (likely(!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate)) ||
++	    (!interruptible && mr3_retry_write(l))) {
++		snapshot = mr3_close(l);
++		goto drain;
++	}
++
++	atomic_inc(&l->writers);
++	if (interruptible) {
++		ret = rt_mutex_lock_interruptible(&l->gate);
++		if (ret) {
++			atomic_dec(&l->writers);
++			return ret;
++		}
++	} else {
++		rt_mutex_lock(&l->gate);
++	}
++	snapshot = mr3_close(l);
++	atomic_dec(&l->writers);
++drain:
++	return snapshot ? mr3_drain_slow(l, interruptible, snapshot) : 0;
++}
++
++void mr3_write_lock(struct rwlock_mr3 *l)
++{
++	mr3_write_acquire(l, false);
++}
++EXPORT_SYMBOL_GPL(mr3_write_lock);
++
++int mr3_write_lock_interruptible(struct rwlock_mr3 *l)
++{
++	return mr3_write_acquire(l, true);
++}
++EXPORT_SYMBOL_GPL(mr3_write_lock_interruptible);
++
++int mr3_write_trylock(struct rwlock_mr3 *l)
++{
++	unsigned long snapshot, candidates;
++
++	mr_context();
++	if (!rt_mutex_trylock(&l->gate))
++		return 0;
++	snapshot = mr3_close(l);
++	candidates = snapshot;
++	if (!mr3_scan(l, MAX_PRIO, MR3_PROBE, &candidates, NULL))
++		return 1;
++	mr3_open(l, snapshot);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mr3_write_trylock);
++
++void mr3_write_unlock(struct rwlock_mr3 *l)
++{
++	mr_context();
++	BUG_ON(rt_mutex_owner(&l->gate) != current);
++	mr3_open(l, 0);
++}
++EXPORT_SYMBOL_GPL(mr3_write_unlock);
+--- /dev/null
++++ b/kernel/locking/rwlock_mr_common.h
+@@ -0,0 +1,61 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LOCKING_RWLOCK_MR_COMMON_H
++#define _LOCKING_RWLOCK_MR_COMMON_H
++static void mr_context(void)
++{
++	BUG_ON(in_atomic() || in_interrupt() || irqs_disabled() ||
++	       READ_ONCE(current->state) != TASK_RUNNING);
++}
++
++/* state or bucket -> holder's pi_lock -> rq. MAX_PRIO means unlinked. */
++static bool mr_set(struct task_struct *p, struct rw_mr_source *s, int prio)
++{
++	struct rw_mr_source **pos;
++	int old;
++	bool changed;
++
++	if (!p || s->prio == prio)
++		return false;
++	raw_spin_lock(&p->pi_lock);
++	old = p->prio;
++	if (s->prio != MAX_PRIO) {
++		pos = &p->mr_sources;
++		while (*pos && *pos != s)
++			pos = &(*pos)->next;
++		BUG_ON(!*pos);
++		*pos = s->next;
++		s->next = NULL;
++	}
++	s->prio = prio;
++	if (prio != MAX_PRIO) {
++		pos = &p->mr_sources;
++		while (*pos && (*pos)->prio <= prio)
++			pos = &(*pos)->next;
++		s->next = *pos;
++		*pos = s;
++	}
++	rt_mutex_mr_recompute(p);
++	changed = old != p->prio;
++	raw_spin_unlock(&p->pi_lock);
++	return changed;
++}
++
++/*
++ * One stack notification per sleep. A priority change before arming is
++ * caught by the comparison under pi_lock. After arming, the scheduler
++ * clears mr_notify under the same lock and queues exactly one callback.
++ * Check the cleared pointer even if priority already changed back.
++ */
++struct mr_notice {
++	struct irq_work work;
++	wait_queue_head_t *queue;
++};
++
++static void mr_notify(struct irq_work *work)
++{
++	struct mr_notice *notice = container_of(work, struct mr_notice, work);
++
++	wake_up_all(notice->queue);
++}
++
++#endif

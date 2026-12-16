@@ -1,0 +1,107 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -120,6 +120,31 @@
+ }
+ EXPORT_SYMBOL_GPL(mr3_window);
+ 
++/* One paired lock, pinned threads. Reset only after all joins. */
++enum { OPEN, POLL, PASS, GATE_FREE, GATE_BUSY, SPENT, ANNOUNCE, ENROLL, NR_STATS };
++struct counts {
++	u64 v[NR_STATS];
++};
++static DEFINE_PER_CPU_ALIGNED(struct counts, trial_counts);
++static bool polling;
++#define COUNT(x) this_cpu_inc(trial_counts.v[x])
++
++void mr3_counts(u64 *sum);
++void mr3_counts(u64 *sum)
++{
++	int cpu, i;
++
++	for_each_possible_cpu(cpu) {
++		struct counts *r = per_cpu_ptr(&trial_counts, cpu);
++
++		for (i = 0; i < NR_STATS; i++) {
++			sum[i] += r->v[i];
++			r->v[i] = 0;
++		}
++	}
++}
++EXPORT_SYMBOL_GPL(mr3_counts);
++
+ static void mr3_announce(struct rwlock_mr3 *l, bool interruptible)
+ {
+ 	int old = atomic_read(&l->writers), next;
+@@ -172,9 +197,27 @@
+ 	 * the claim, in which case the pass is spent without a refund.
+ 	 * Only mr3_publish() can commit a reader under this bucket lock.
+ 	 */
+-	writers = gate ? 0 : atomic_read(&l->writers);
+-	ok = (!writers || (allow && mr3_pass(l, writers))) &&
+-	     mr3_publish(l, b->bit);
++	writers = atomic_read(&l->writers);
++	ok = gate || !writers;
++	if (!ok && allow && mr3_pass(l, writers)) {
++		COUNT(SPENT);
++		ok = true;
++	}
++	ok = ok && mr3_publish(l, b->bit);
++	if (ok) {
++		if (gate) {
++			if (writers)
++				COUNT(GATE_BUSY);
++			else
++				COUNT(GATE_FREE);
++		} else if (writers) {
++			COUNT(PASS);
++		} else if (READ_ONCE(polling)) {
++			COUNT(POLL);
++		} else {
++			COUNT(OPEN);
++		}
++	}
+ 	BUG_ON(gate && !ok);
+ 	if (ok) {
+ 		g->owner = current;
+@@ -370,6 +413,7 @@
+ 				WRITE_ONCE(l->pending, l->pending + 1);
+ 				spin_unlock(&q->lock);
+ 				g->drain = q;
++				COUNT(ENROLL);
+ 			}
+ 			if (mr_set(g->owner, &g->source, prio))
+ 				targets[n++] = get_task_struct(g->owner);
+@@ -539,7 +583,7 @@
+ 	return false;
+ }
+ 
+-static bool mr3_retry_write(struct rwlock_mr3 *l)
++static bool mr3_do_retry_write(struct rwlock_mr3 *l)
+ {
+ 	unsigned int i;
+ 
+@@ -555,6 +599,16 @@
+ 	return !i && mr3_handoff(l);
+ }
+ 
++static bool mr3_retry_write(struct rwlock_mr3 *l)
++{
++	bool ok;
++
++	WRITE_ONCE(polling, true);
++	ok = mr3_do_retry_write(l);
++	WRITE_ONCE(polling, false);
++	return ok;
++}
++
+ /*
+  * Only writers about to block need to announce. A direct gate winner
+  * closes exactly as a try-writer does. Readers that beat close are in
+@@ -573,6 +627,7 @@
+ 	}
+ 
+ 	mr3_announce(l, interruptible);
++	COUNT(ANNOUNCE);
+ 	if (interruptible) {
+ 		ret = rt_mutex_lock_interruptible(&l->gate);
+ 		if (ret) {

@@ -1,0 +1,37 @@
+Subject: [PATCH] locking: Limit extended MR writer retries (cap)
+
+Keep the initial retry loop intact. Only restrict the optional
+second round of polling before joining the PI gate.
+---
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -8,6 +8,7 @@
+ #include <linux/rwlock_mr3.h>
+ #include <linux/sched/rt.h>
+ #include <linux/sched/stat.h>
++#include <linux/ktime.h>
+ #include <linux/sched/task.h>
+ #include <linux/sched/debug.h>
+ #include "rtmutex_common.h"
+@@ -467,6 +468,7 @@
+ {
+ 	unsigned long hints = atomic_long_read(&l->admission);
+ 	unsigned int left, spread;
++	u64 start;
+ 
+ 	if (hints & MR3_CLOSED || atomic_read(&l->writers) ||
+ 	    !single_task_running())
+@@ -477,9 +479,12 @@
+ 
+ 	/* One owner-sampling interval per additional CPU hint. */
+ 	left = 16 * min(spread - 1, 8U);
++	/* Sample elapsed time only in the speculative extension. */
++	start = ktime_get_ns();
+ 	for (; mr3_retry(l, left); left--) {
+ 		if (atomic_read(&l->writers) || mr3_closed(l) ||
+-		    (!(left & 15) && !single_task_running()))
++		    (!(left & 15) && (!single_task_running() ||
++				      ktime_get_ns() - start >= 32 * NSEC_PER_USEC)))
+ 			break;
+ 		if (!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate))
+ 			return true;

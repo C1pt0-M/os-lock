@@ -22,6 +22,9 @@
 #include <linux/lock_pi_stats.h>
 
 #include "rtmutex_common.h"
+#ifdef CONFIG_RWLOCK_PI_MULTI
+#include <linux/rwlock_mr3.h>
+#endif
 
 /*
  * lock->owner state tracking:
@@ -398,6 +401,14 @@ static void rt_mutex_adjust_prio(struct task_struct *p)
 	else if (p->prio > old_prio)
 		lock_pi_stats_inc(LOCK_PI_STAT_DEBOOST);
 }
+
+#ifdef CONFIG_RWLOCK_PI_MULTI
+/* Caller holds p->pi_lock. A real RT waiter, if any, remains pi_top_task. */
+void rt_mutex_mr_recompute(struct task_struct *p)
+{
+	rt_mutex_adjust_prio(p);
+}
+#endif
 
 /*
  * Deadlock detection is conditional:
@@ -1120,8 +1131,8 @@ static void mark_wakeup_next_waiter(struct wake_q_head *wake_q,
  *
  * When invoked from rt_mutex_start_proxy_lock() waiter::task != current !
  */
-static void remove_waiter(struct rt_mutex *lock,
-			  struct rt_mutex_waiter *waiter)
+static void unlink_rt_waiter(struct rt_mutex *lock,
+			     struct rt_mutex_waiter *waiter, bool grant)
 {
 	bool is_top_waiter = (waiter == rt_mutex_top_waiter(lock));
 	struct task_struct *owner = rt_mutex_owner(lock);
@@ -1133,7 +1144,8 @@ static void remove_waiter(struct rt_mutex *lock,
 	if (!waiter_task) /* never enqueued */
 		return;
 
-	lock_pi_stats_inc(LOCK_PI_STAT_CANCEL);
+	if (!grant)
+		lock_pi_stats_inc(LOCK_PI_STAT_CANCEL);
 
 	raw_spin_lock(&waiter_task->pi_lock);
 	rt_mutex_dequeue(lock, waiter);
@@ -1157,7 +1169,7 @@ static void remove_waiter(struct rt_mutex *lock,
 	rt_mutex_adjust_prio(owner);
 
 	/* Store the lock on which owner is blocked or NULL */
-	next_lock = task_blocked_on_lock(owner);
+	next_lock = grant ? NULL : task_blocked_on_lock(owner);
 
 	raw_spin_unlock(&owner->pi_lock);
 
@@ -1177,6 +1189,11 @@ static void remove_waiter(struct rt_mutex *lock,
 				   next_lock, NULL, waiter_task);
 
 	raw_spin_lock_irq(&lock->wait_lock);
+}
+
+static void remove_waiter(struct rt_mutex *lock, struct rt_mutex_waiter *waiter)
+{
+	unlink_rt_waiter(lock, waiter, false);
 }
 
 /*
@@ -1210,6 +1227,9 @@ void rt_mutex_adjust_pi(struct task_struct *task)
 void rt_mutex_init_waiter(struct rt_mutex_waiter *waiter)
 {
 	debug_rt_mutex_init_waiter(waiter);
+#ifdef CONFIG_RWLOCK_PI_MULTI
+	waiter->mr_reader = false;
+#endif
 	RB_CLEAR_NODE(&waiter->pi_tree_entry);
 	RB_CLEAR_NODE(&waiter->tree_entry);
 	waiter->task = NULL;
@@ -1344,6 +1364,100 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
 
 	return ret;
 }
+
+#ifdef CONFIG_RWLOCK_PI_MULTI
+/* Only MR slow readers carry a guard. Both flags are under wait_lock. */
+struct mr_reader_waiter {
+	struct rt_mutex_waiter waiter;
+	struct mr3_guard *guard;
+	bool granted;
+};
+
+/* True means we own the gate. False means the leader registered us. */
+bool __sched rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard)
+{
+	struct mr_reader_waiter r = { .guard = guard };
+	struct rt_mutex_waiter *w = &r.waiter;
+	int ret;
+
+	might_sleep();
+	mutex_acquire(&lock->dep_map, 0, 0, _RET_IP_);
+	if (rt_mutex_cmpxchg_acquire(lock, NULL, current, 0))
+		return true;
+
+	rt_mutex_init_waiter(w);
+	raw_spin_lock_irq(&lock->wait_lock);
+	if (!try_to_take_rt_mutex(lock, current, NULL)) {
+		set_current_state(TASK_UNINTERRUPTIBLE);
+		ret = task_blocks_on_rt_mutex(lock, w, current, RT_MUTEX_MIN_CHAINWALK);
+		if (unlikely(ret)) {
+			__set_current_state(TASK_RUNNING);
+			remove_waiter(lock, w);
+			rt_mutex_handle_deadlock(ret, RT_MUTEX_MIN_CHAINWALK, lock, w);
+			fixup_rt_mutex_waiters(lock, true);
+			raw_spin_unlock_irq(&lock->wait_lock);
+			debug_rt_mutex_free_waiter(w);
+			mutex_release(&lock->dep_map, _RET_IP_);
+			rt_mutex_lock(lock);
+			return true;
+		}
+		/* Chain walk may drop wait_lock. Publish the type only now. */
+		w->mr_reader = true;
+		while (!r.granted && !try_to_take_rt_mutex(lock, current, w)) {
+			raw_spin_unlock_irq(&lock->wait_lock);
+			debug_rt_mutex_print_deadlock(w);
+			schedule();
+			raw_spin_lock_irq(&lock->wait_lock);
+			set_current_state(TASK_UNINTERRUPTIBLE);
+		}
+		__set_current_state(TASK_RUNNING);
+		if (!r.granted)
+			fixup_rt_mutex_waiters(lock, true);
+	}
+	raw_spin_unlock_irq(&lock->wait_lock);
+	debug_rt_mutex_free_waiter(w);
+	if (r.granted)
+		mutex_release(&lock->dep_map, _RET_IP_);
+	return !r.granted;
+}
+
+/* Gate held and open. Never skip a waiter or walk past a writer. */
+unsigned int rt_mutex_mr_grant(struct rwlock_mr3 *l, unsigned int limit)
+{
+	struct rt_mutex *lock = &l->gate;
+	DEFINE_WAKE_Q(wake_q);
+	unsigned int n = 0;
+
+	if (!limit || !((unsigned long)READ_ONCE(lock->owner) & RT_MUTEX_HAS_WAITERS))
+		return 0;
+
+	raw_spin_lock_irq(&lock->wait_lock);
+	if (WARN_ON_ONCE(rt_mutex_owner(lock) != current)) {
+		raw_spin_unlock_irq(&lock->wait_lock);
+		return 0;
+	}
+	while (n < limit) {
+		struct rt_mutex_waiter *w = rt_mutex_top_waiter(lock);
+		struct mr_reader_waiter *r;
+
+		if (!w || !w->mr_reader || rt_prio(w->prio) ||
+		    rt_prio(READ_ONCE(w->task->prio)) || rt_prio(current->prio))
+			break;
+		r = container_of(w, struct mr_reader_waiter, waiter);
+		if (!mr3_register_peer(l, r->guard, w->task))
+			break;
+		unlink_rt_waiter(lock, w, true);
+		r->granted = true;
+		wake_q_add(&wake_q, w->task);
+		n++;
+	}
+	if (n)
+		fixup_rt_mutex_waiters(lock, false);
+	raw_spin_unlock_irq(&lock->wait_lock);
+	wake_up_q(&wake_q);
+	return n;
+}
+#endif
 
 static inline int __rt_mutex_slowtrylock(struct rt_mutex *lock)
 {

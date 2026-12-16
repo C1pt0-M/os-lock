@@ -1,0 +1,142 @@
+Check the embedded reader on the compact x86-64 task layout.
+Apply after the spill test delta for the same probe.
+---
+--- a/edge.c
++++ b/edge.c
+@@ -24,6 +24,7 @@
+ 
+ static DEFINE_PAIRED_RWLOCK(shared);
+ static DEFINE_PAIRED_RWLOCK(other);
++static struct rwlock_pi_pair hold[SPARES - 1];
+ enum pressure_mode { SINGLE_FAIL, DOUBLE_FAIL, CALLER_GUARD, BURST };
+ static enum pressure_mode mode;
+ static const char *const modes[] = { "single", "double", "guarded", "burst" };
+@@ -57,6 +58,11 @@
+ 		atomic_inc(&errors);
+ }
+ 
++static bool spill_idle(void)
++{
++	return !current->thread.paired_spill.link.lock && !current->paired_drain;
++}
++
+ static int actor(void *arg)
+ {
+ 	struct worker *t = arg;
+@@ -71,9 +77,10 @@
+ 		current->paired_fail_alloc = true;
+ 		read_lock(&shared);
+ 		verify_actor(!current->paired_fail_alloc && !current->paired_counted);
+-		if (current->paired_spill.owner == current) {
++		if (current->thread.paired_spill.link.lock &&
++		    current->thread.paired_spill.source.embedded) {
+ 			verify_actor(!current->paired_readers &&
+-				     current->paired_spill.link.lock == &shared.backend);
++				     current->thread.paired_spill.link.lock == &shared.backend);
+ 			atomic_inc(&local_records);
+ 		} else {
+ 			verify_actor(!!current->paired_readers);
+@@ -83,13 +90,13 @@
+ 		wait_for_completion(&t->drop);
+ 		atomic_dec(&live);
+ 		read_unlock(&shared.front);
+-		verify_actor(!current->paired_readers && !current->paired_spill.owner);
++		verify_actor(!current->paired_readers && spill_idle());
+ 	} else if (i < READERS) {
+ 		if (mode != SINGLE_FAIL && i >= TRACKED) {
+ 			current->paired_fail_alloc = true;
+ 			read_lock(&other);
+-			verify_actor(current->paired_spill.owner == current &&
+-				     current->paired_spill.link.lock == &other.backend);
++			verify_actor(current->thread.paired_spill.source.embedded &&
++				     current->thread.paired_spill.link.lock == &other.backend);
+ 		}
+ 		if (i >= NORMAL)
+ 			current->paired_fail_alloc = true;
+@@ -104,7 +111,7 @@
+ 				return 0;
+ 			}
+ 			verify_actor(current->paired_fail_alloc && g.owner == current &&
+-				     g.link.lock == &shared.backend);
++				     g.node.link.lock == &shared.backend);
+ 			current->paired_fail_alloc = false;
+ 			verify_actor(paired_mr_read_guarded(&shared, &g) == -EBUSY);
+ 			verify_actor(paired_mr_release_guarded(&other, &g) == -EPERM);
+@@ -114,12 +121,12 @@
+ 		}
+ 		verify_actor(current->paired_counted == (mode == DOUBLE_FAIL && i >= TRACKED));
+ 		if (i >= TRACKED && mode == SINGLE_FAIL) {
+-			verify_actor(current->paired_spill.owner == current &&
+-				     current->paired_spill.link.lock == &shared.backend);
++			verify_actor(current->thread.paired_spill.source.embedded &&
++				     current->thread.paired_spill.link.lock == &shared.backend);
+ 			verify_actor(!current->paired_readers);
+ 		}
+ 		if (i < TRACKED)
+-			verify_actor(!current->paired_spill.owner);
++			verify_actor(spill_idle());
+ 		if (mode == DOUBLE_FAIL && i >= TRACKED) {
+ 			/* A local count cannot justify underflow on another lock. */
+ 			verify_actor(paired_mr_read_release(&nest[0]) == -EPERM);
+@@ -137,7 +144,7 @@
+ 		}
+ 		if (mode != SINGLE_FAIL && i >= TRACKED)
+ 			read_unlock(&other);
+-		verify_actor(!current->paired_counted && !current->paired_spill.owner);
++		verify_actor(!current->paired_counted && spill_idle());
+ 		if (i >= NORMAL)
+ 			verify_actor(!current->paired_readers);
+ 	} else {
+@@ -243,6 +250,8 @@
+ 	CHECK(!READ_ONCE(shared.backend.pending));
+ 	for (i = 0; i < READERS; i++)
+ 		CHECK(READ_ONCE(TASK(i)->prio) == 120 && !READ_ONCE(TASK(i)->mr_sources));
++	for (i = 0; i < READERS; i++)
++		CHECK(!READ_ONCE(TASK(i)->paired_drain));
+ 	CHECK(!start_worker(LAST_WRITER));
+ 	UNTIL(donated(READERS) && READ_ONCE(TASK(LAST_WRITER)->mr_notify));
+ 	for (i = 0; i < READERS; i++) {
+@@ -367,9 +376,31 @@
+ 	read_lock(&shared);
+ 	CHECK(!current->paired_fail_alloc && !atomic_read(&shared.untracked));
+ 	CHECK(!current->paired_counted);
++	/* The first borrowed guard is on shared, keep the other seven live. */
++	for (i = 0; i < ARRAY_SIZE(hold); i++) {
++		rwlock_init_paired(&hold[i]);
++		current->paired_fail_alloc = true;
++		read_lock(&hold[i]);
++		CHECK(!current->paired_fail_alloc && !current->paired_counted);
++		CHECK(!current->thread.paired_spill.link.lock);
++	}
++	current->paired_fail_alloc = true;
++	read_lock(&other);
++	CHECK(!current->paired_fail_alloc && !current->paired_counted);
++	CHECK(current->thread.paired_spill.link.lock == &other.backend);
++	CHECK(current->thread.paired_spill.source.embedded);
++	CHECK(current->thread.paired_spill.source.bucket_cpu == cpu);
++	CHECK(!current->paired_drain && !write_trylock(&other));
+ 	CHECK(!set_cpus_allowed_ptr(current, cpumask_of(last)));
+ 	CHECK(raw_smp_processor_id() == last);
+-	/* Unlink a middle record first, then the borrowed head after migration. */
++	CHECK(current->thread.paired_spill.source.bucket_cpu == cpu);
++	CHECK(!paired_mr_read_release(&other));
++	CHECK(!current->thread.paired_spill.link.lock && !current->paired_drain);
++	CHECK(paired_mr_read_release(&other) == -EPERM);
++	CHECK(write_trylock(&other));
++	write_unlock(&other);
++	for (i = 0; i < ARRAY_SIZE(hold); i++)
++		read_unlock(&hold[i]);
+ 	CHECK(!paired_mr_read_release(&nest[4]));
+ 	CHECK(paired_mr_read_release(&nest[4]) == -EPERM);
+ 	read_unlock(&shared.front);
+@@ -528,6 +559,10 @@
+ 	cache_test = proc_create_single("pair_cache_test", 0400, NULL, cache_show);
+ 	if (!cache_test)
+ 		return -ENOMEM;
++	pr_info("FIT_PASS rounds=%u task=%zu thread=%zu fpu=%zu node=%zu migration=%d clean=ok\n",
++		rounds, sizeof(struct task_struct), offsetof(struct task_struct, thread),
++		offsetof(struct thread_struct, fpu), sizeof(struct mr3_node),
++		num_online_cpus() > 1);
+ 	pr_info("SPILL_EDGE rounds=%u tracked=22 reserve=8 spill=2 counted=0 cancel=ok redonate=ok deep_counted=2 guarded=22 burst_local=%d\n", rounds, atomic_read(&local_records));
+ 	pr_info("EDGE_PASS rounds=%u cpus=%u tracked=%d reserve=8 counted=2 depth=%d invalid=ok borrow_cancel=ok\n",
+ 			rounds, num_online_cpus(), TRACKED, DEPTH);

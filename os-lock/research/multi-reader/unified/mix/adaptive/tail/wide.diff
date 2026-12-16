@@ -1,0 +1,17 @@
+Subject: [PATCH] locking: Limit extended MR writer retries (wide)
+
+Keep the initial retry loop intact. Only restrict the optional
+second round of polling before joining the PI gate.
+---
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -472,7 +472,8 @@
+ 	    !single_task_running())
+ 		return false;
+ 	spread = hweight_long(hints);
+-	if (spread < 2)
++	/* Narrow handoffs rarely pay back additional writer polling. */
++	if (spread < 4)
+ 		return false;
+ 
+ 	/* One owner-sampling interval per additional CPU hint. */
