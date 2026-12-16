@@ -1,0 +1,88 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -459,6 +459,31 @@
+ 	return 0;
+ }
+ 
++/* Diagnostic guest. The pinned writer is the only producer. */
++enum { LIMIT_HIT, CLOSED, BUSY, FEW, SKIP, COLD, WARM, WON, LOST, STATS };
++struct phase_counts {
++	u64 v[STATS];
++};
++static DEFINE_PER_CPU_ALIGNED(struct phase_counts, samples);
++#define EVENT(x) this_cpu_inc(samples.v[x])
++
++void mr3_experiment(unsigned int phase, unsigned int unused, u64 *out);
++void mr3_experiment(unsigned int phase, unsigned int unused, u64 *out)
++{
++	int cpu, i;
++
++	/* Reset observations only. Preserve the bucket between phases. */
++	for_each_possible_cpu(cpu) {
++		struct phase_counts *c = per_cpu_ptr(&samples, cpu);
++
++		for (i = 0; i < STATS; i++) {
++			out[i] += c->v[i];
++			c->v[i] = 0;
++		}
++	}
++}
++EXPORT_SYMBOL_GPL(mr3_experiment);
++
+ /*
+  * Only after exhausting the normal budget. Sticky CPU hints can alias
+  * and outlive readers. Use them only to limit speculation, never to
+@@ -471,12 +496,20 @@
+ 	unsigned int left, spread;
+ 	s8 credit;
+ 
+-	if (hints & MR3_CLOSED || atomic_read(&l->writers) ||
+-	    !single_task_running())
++	EVENT(LIMIT_HIT);
++	if (hints & MR3_CLOSED || atomic_read(&l->writers)) {
++		EVENT(CLOSED);
++		return false;
++	}
++	if (!single_task_running()) {
++		EVENT(BUSY);
+ 		return false;
++	}
+ 	spread = hweight_long(hints);
+-	if (spread < 2)
++	if (spread < 2) {
++		EVENT(FEW);
+ 		return false;
++	}
+ 
+ 	/*
+ 	 * A win permits eight consecutive misses. After that, probe
+@@ -487,10 +520,15 @@
+ 	bucket = &raw_cpu_ptr(&mr3_tables)->buckets[hash_ptr(l, MR3_BITS)];
+ 	credit = READ_ONCE(bucket->retry_credit);
+ 	if (credit < 0) {
++		EVENT(SKIP);
+ 		WRITE_ONCE(bucket->retry_credit, credit + 1);
+ 		return false;
+ 	}
+ 
++	if (credit)
++		EVENT(WARM);
++	else
++		EVENT(COLD);
+ 	/* One owner-sampling interval per additional CPU hint. */
+ 	left = 16 * min(spread - 1, 8U);
+ 	for (; mr3_retry(l, left); left--) {
+@@ -498,11 +536,13 @@
+ 		    (!(left & 15) && !single_task_running()))
+ 			break;
+ 		if (!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate)) {
++			EVENT(WON);
+ 			WRITE_ONCE(bucket->retry_credit, 8);
+ 			return true;
+ 		}
+ 		cpu_relax();
+ 	}
++	EVENT(LOST);
+ 	WRITE_ONCE(bucket->retry_credit, credit > 1 ? credit - 1 : -7);
+ 	return false;
+ }

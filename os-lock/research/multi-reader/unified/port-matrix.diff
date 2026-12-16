@@ -1,0 +1,104 @@
+--- a/pi_matrix.c
++++ b/pi_matrix.c
+@@ -16,7 +16,7 @@
+ #if defined(CONFIG_MUTEX_PI) && defined(CONFIG_RWSEM_PI) && defined(CONFIG_RWLOCK_PI)
+ enum backend { MUTEX_PI, SEM_PI, RW_PI, MULTI_PI };
+ enum { READERS = 4, REQUEST = READERS, LATE, NWORKERS };
+-static const char * const names[] = { "mutex", "rwsem", "rwlock_pi", "mr" };
++static const char * const names[] = { "mutex", "rwsem", "rwlock_pi", "paired_mr" };
+ static unsigned int rounds = 3;
+ module_param(rounds, uint, 0444);
+ 
+@@ -25,9 +25,6 @@
+ 	struct completion acquired, release, done;
+ 	bool write, interruptible;
+ 	int prio, ret;
+-#ifdef CONFIG_RWLOCK_PI_MULTI
+-	struct mr3_guard guard;
+-#endif
+ };
+ 
+ static struct {
+@@ -36,7 +33,7 @@
+ 	struct rw_semaphore sem;
+ 	rwlock_pi_t rw;
+ #ifdef CONFIG_RWLOCK_PI_MULTI
+-	struct rwlock_mr3 mr;
++	struct rwlock_pi_pair mr;
+ #endif
+ 	struct worker workers[NWORKERS];
+ 	atomic_t readers, writers, errors;
+@@ -78,11 +75,11 @@
+ #ifdef CONFIG_RWLOCK_PI_MULTI
+ 	case MULTI_PI:
+ 		if (w->interruptible)
+-			return mr3_write_lock_interruptible(&s.mr);
++			return paired_mr_write_interruptible(&s.mr);
+ 		if (w->write)
+-			mr3_write_lock(&s.mr);
++			write_lock(&s.mr);
+ 		else
+-			mr3_read_lock(&s.mr, &w->guard);
++			read_lock(&s.mr.front);
+ 		break;
+ #endif
+ 	default:
+@@ -112,9 +109,9 @@
+ #ifdef CONFIG_RWLOCK_PI_MULTI
+ 	case MULTI_PI:
+ 		if (w->write)
+-			mr3_write_unlock(&s.mr);
++			write_unlock(&s.mr);
+ 		else
+-			mr3_read_unlock(&s.mr, &w->guard);
++			read_unlock(&s.mr);
+ 		break;
+ #endif
+ 	default:
+@@ -196,7 +193,7 @@
+ {
+ #ifdef CONFIG_RWLOCK_PI_MULTI
+ 	if (s.kind == MULTI_PI)
+-		return mr3_closed(&s.mr) && READ_ONCE(s.mr.pending) == n &&
++		return mr3_closed(&s.mr.backend) && READ_ONCE(s.mr.backend.pending) == n &&
+ 		       READ_ONCE(TASK(REQUEST)->mr_notify);
+ #endif
+ 	return atomic_read(s.kind == SEM_PI ? &s.sem.pi.readers : &s.rw.readers) == n;
+@@ -315,29 +312,17 @@
+ 
+ 	if (!rounds || rounds > 100)
+ 		return -EINVAL;
+-	mutex_init_pi(&s.m);
+-	init_rwsem_pi(&s.sem);
+-	rwlock_init_pi(&s.rw);
+-#ifdef CONFIG_RWLOCK_PI_MULTI
+-	mr3_init(&s.mr);
+-#endif
++	rwlock_init_paired(&s.mr);
++	s.kind = MULTI_PI;
+ 	for (r = 1; r <= rounds; r++) {
+-		for (s.kind = MUTEX_PI; s.kind <= MULTI_PI; s.kind++) {
+-			if (s.kind == MULTI_PI && !IS_ENABLED(CONFIG_RWLOCK_PI_MULTI))
+-				continue;
+-			for (c = 0; c < CASES; c++) {
+-				if (s.kind == MUTEX_PI && (c == WRITE_READ || c >= READ_READ))
+-					continue;
+-				if (s.kind == RW_PI && c == CANCEL)
+-					continue;
+-				ret = trial(c, r);
+-				if (ret)
+-					return ret;
+-				count++;
+-			}
++		for (c = 0; c < CASES; c++) {
++			ret = trial(c, r);
++			if (ret)
++				return ret;
++			count++;
+ 		}
+ 	}
+-	pr_info("PI_MATRIX_PASS,rounds=%u,cases=%d,mr=%d\n",
++	pr_info("PAIRED_MATRIX_PASS,rounds=%u,cases=%d,mr=%d\n",
+ 		rounds, count, IS_ENABLED(CONFIG_RWLOCK_PI_MULTI));
+ 	return 0;
+ }

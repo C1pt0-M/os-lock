@@ -1,0 +1,15 @@
+Subject: [PATCH] locking: Halve initial MR writer polling budget
+
+Preserve optional handoff attempts after the shorter primary loop.
+---
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -17,7 +17,7 @@
+ #define MR3_BATCH 8
+ /* Readers often wait together. Keep their speculative work short. */
+ #define MR3_READ_RETRIES 16
+-#define MR3_WRITE_RETRIES 256
++#define MR3_WRITE_RETRIES 128
+ 
+ struct mr3_bucket {
+ 	raw_spinlock_t guard;

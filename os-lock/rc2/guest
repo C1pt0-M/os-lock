@@ -1,0 +1,12 @@
+echo RC2_BEGIN
+run paired-matrix pair_matrix rounds=3
+run paired-queue queue
+if [ "${PI_QUICK:-0}" != 1 ]; then
+    for suite in 1 8 9 7; do
+        run "paired-$suite" paired suite="$suite" kind=2 reliability_secs=2
+    done
+    for kind in 0 2; do
+        run "load-$kind" paired suite=3 kind="$kind"
+    done
+fi
+echo RC2_END

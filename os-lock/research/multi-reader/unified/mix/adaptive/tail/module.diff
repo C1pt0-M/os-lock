@@ -1,0 +1,204 @@
+--- a/mix.c
++++ b/mix.c
+@@ -14,9 +14,9 @@
+ #define N 8
+ #define OPS 5000
+ #define LIMIT 262144
+-#define WINDOW (400 * NSEC_PER_MSEC)
++#define WINDOW (1000 * NSEC_PER_MSEC)
+ enum { SINGLE, DIRECT, PAIR, PATHS };
+-static const char * const names[] = { "single", "mr", "pair" };
++
+ static int order;
+ module_param(order, int, 0444);
+ static rwlock_pi_t single;
+@@ -28,8 +28,14 @@
+ static atomic_t current_r, current_w;
+ static bool timed;
+ 
+-#ifdef DIAG
+-extern void mr3_experiment(unsigned int rb, unsigned int db, u64 *stats);
++#ifdef TRACE_TAIL
++extern void mr3_tail(unsigned int policy, u64 *out);
++
++enum { START, MORE, STOP, QUEUE, GRANT, HINTS, WON, CUT, NFIELDS };
++struct stamp {
++	u64 v[NFIELDS];
++};
++static struct stamp *samples;
+ #endif
+ 
+ struct worker {
+@@ -102,6 +108,10 @@
+ 		t = ktime_get_ns();
+ 		take(write, &g);
+ 		w->wait[w->ops] = ktime_get_ns() - t;
++#ifdef TRACE_TAIL
++		if (write)
++			mr3_tail(0, samples[w->ops].v);
++#endif
+ 		if (write) {
+ 			if (atomic_inc_return(&current_w) != 1 || atomic_read(&current_r))
+ 				w->bad++;
+@@ -144,15 +154,70 @@
+ 	return (x > y) - (x < y);
+ }
+ 
+-static int trial(const char *key, unsigned int rb, unsigned int db)
++static int writer_stats(const char *key, struct worker *w)
++{
++	unsigned int i, slow = 0;
++#ifdef TRACE_TAIL
++	unsigned int tries[9] = { }, wins[9] = { };
++	unsigned int extra = 0, cut = 0, queued = 0;
++	u64 *sorted;
++	u64 threshold;
++
++	sorted = kvmalloc_array(w->ops, sizeof(*sorted), GFP_KERNEL);
++	if (!sorted)
++		return -ENOMEM;
++	memcpy(sorted, w->wait, w->ops * sizeof(*sorted));
++	sort(sorted, w->ops, sizeof(*sorted), compare, NULL);
++	threshold = sorted[w->ops - 1 - w->ops / 100];
++	kvfree(sorted);
++#endif
++	for (i = 0; i < w->ops; i++) {
++		u64 wait = w->wait[i];
++
++		slow += wait > 2 * NSEC_PER_MSEC;
++#ifdef TRACE_TAIL
++		{
++			u64 *r = samples[i].v;
++			u64 spin = r[STOP] - r[MORE];
++			u64 queue = r[GRANT] - r[QUEUE];
++			u64 before = r[MORE] ?: r[QUEUE];
++			u64 base = before ? before - r[START] : 0;
++
++			if (!r[START] || r[HINTS] > 8 || r[WON] > 1 ||
++			    r[CUT] > 1 || queue > wait || spin > wait ||
++			    base > wait || base + spin + queue > wait ||
++			    (r[MORE] && !(r[WON] ^ !!r[QUEUE])))
++				return -EINVAL;
++			if (r[MORE]) {
++				tries[r[HINTS]]++;
++				wins[r[HINTS]] += r[WON];
++				extra++;
++				cut += r[CUT];
++			}
++			queued += !!r[QUEUE];
++			if (wait >= threshold)
++				pr_info("SLOWEST,%s,%llu,%llu,%llu,%llu,%llu,%llu\n",
++					key, wait, base, spin, queue, r[HINTS], r[WON]);
++		}
++#endif
++	}
++#ifdef TRACE_TAIL
++	pr_info("STAGES,%s,%u,%u,%u,%llu\n", key, extra, cut, queued, threshold);
++	for (i = 2; i <= 8; i++)
++		if (tries[i])
++			pr_info("HINT,%s,%u,%u,%u\n", key, i, tries[i], wins[i]);
++#endif
++	pr_info("OVER2,%s,%u,%u\n", key, w->ops, slow);
++	return 0;
++}
++
++static int trial(const char *key, unsigned int policy)
+ {
+ 	int n, i, bad = 0;
+ 	u64 writes = 0;
+-#ifdef DIAG
+-	u64 counters[9] = { };
+ 
+-	mr3_experiment(rb, db, counters);
+-	memset(counters, 0, sizeof(counters));
++#ifdef TRACE_TAIL
++	mr3_tail(policy, NULL);
+ #endif
+ 	generation = 0;
+ 	inverse = ~0ULL;
+@@ -188,12 +253,8 @@
+ 	    atomic_read(&current_r) || atomic_read(&current_w) ||
+ 	    pair.backend.pending || direct.pending || atomic_read(&pair.untracked))
+ 		return -EINVAL;
+-#ifdef DIAG
+-	mr3_experiment(256, 0, counters);
+-	pr_info("PROBE,%s,%u,%u,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu,%llu\n",
+-		key, rb, db, counters[0], counters[1], counters[2], counters[3],
+-		counters[4], counters[5], counters[6], counters[7], counters[8]);
+-#endif
++	if (writer_stats(key, &workers[7]))
++		return -EINVAL;
+ 	for (i = 0; i < N; i++) {
+ 		struct worker *w = &workers[i];
+ 		unsigned int count = w->ops;
+@@ -211,7 +272,7 @@
+ {
+ 	int i, ret = -ENOMEM;
+ 
+-	if (order < 0 || order >= PATHS || num_online_cpus() != 4)
++	if (order < 0 || order >= PATHS || (num_online_cpus() != 4 && num_online_cpus() != 8))
+ 		return -EINVAL;
+ 	for (i = 0; i < N; ++i) {
+ 		workers[i].wait = kvcalloc(LIMIT, sizeof(u64), GFP_KERNEL);
+@@ -221,41 +282,34 @@
+ 	rwlock_init_pi(&single);
+ 	mr3_init(&direct);
+ 	readers = 7;
+-	for (i = 0; i < PATHS; i++) {
+-		path = (order + i) % PATHS;
+-		timed = false;
+-		ret = trial(names[path], 256, 0);
++	path = PAIR;
++	timed = true;
++#ifdef TRACE_TAIL
++	samples = kvcalloc(LIMIT, sizeof(*samples), GFP_KERNEL);
++	if (!samples)
++		goto out;
++	for (i = 0; i < 4; i++) {
++		static const char * const keys[] = { "short", "spread", "wide", "cap" };
++		unsigned int index = (order + i) % 4;
++
++		ret = trial(keys[index], index);
+ 		if (ret)
+ 			goto out;
+-		timed = true;
+-		ret = trial(names[path], 256, 0);
++	}
++#else
++	for (i = 0; i < 3; i++) {
++		static const char * const keys[] = { "one", "two", "three" };
++
++		ret = trial(keys[i], 0);
+ 		if (ret)
+ 			goto out;
+ 	}
+-#ifdef DIAG
+-	{
+-		static const struct {
+-			const char *key;
+-			unsigned int rb, db;
+-		} tests[] = {
+-			{ "queue", 0, 0 }, { "short", 16, 0 },
+-			{ "long", 1024, 0 }, { "dr16", 256, 16 },
+-			{ "dr64", 256, 64 }, { "dr256", 256, 256 },
+-		};
+-
+-		path = PAIR;
+-		timed = false;
+-		for (i = 0; i < ARRAY_SIZE(tests); ++i) {
+-			int j = (i + 2 * order) % ARRAY_SIZE(tests);
+-
+-			ret = trial(tests[j].key, tests[j].rb, tests[j].db);
+-			if (ret)
+-				goto out;
+-		}
+-	}
+ #endif
+ 	pr_info("MIX_PASS order=%d\n", order);
+ out:
++#ifdef TRACE_TAIL
++	kvfree(samples);
++#endif
+ 	for (i = 0; i < N; ++i)
+ 		kvfree(workers[i].wait);
+ 	return ret;

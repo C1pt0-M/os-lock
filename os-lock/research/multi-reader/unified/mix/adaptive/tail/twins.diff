@@ -1,0 +1,68 @@
+--- a/mix.c
++++ b/mix.c
+@@ -14,7 +14,8 @@
+ #define N 8
+ #define OPS 5000
+ #define LIMIT 262144
+-#define WINDOW (1000 * NSEC_PER_MSEC)
++extern void mr3_bench_min(unsigned int bits);
++static u64 window_ns;
+ enum { SINGLE, DIRECT, PAIR, PATHS };
+ 
+ static int order;
+@@ -98,7 +99,7 @@
+ 	nv = current->nvcsw;
+ 	ni = current->nivcsw;
+ 	task_cputime_adjusted(current, &u0, &k0);
+-	while (timed ? ktime_get_ns() - epoch < WINDOW : w->ops < OPS) {
++	while (timed ? ktime_get_ns() - epoch < window_ns : w->ops < OPS) {
+ 		u64 t, held;
+ 
+ 		if (w->ops >= LIMIT) {
+@@ -272,7 +273,7 @@
+ {
+ 	int i, ret = -ENOMEM;
+ 
+-	if (order < 0 || order >= PATHS || (num_online_cpus() != 4 && num_online_cpus() != 8))
++	if (order < 0 || order >= PATHS || num_online_cpus() != 4)
+ 		return -EINVAL;
+ 	for (i = 0; i < N; ++i) {
+ 		workers[i].wait = kvcalloc(LIMIT, sizeof(u64), GFP_KERNEL);
+@@ -284,27 +285,19 @@
+ 	readers = 7;
+ 	path = PAIR;
+ 	timed = true;
+-#ifdef TRACE_TAIL
+-	samples = kvcalloc(LIMIT, sizeof(*samples), GFP_KERNEL);
+-	if (!samples)
+-		goto out;
+-	for (i = 0; i < 4; i++) {
+-		static const char * const keys[] = { "short", "spread", "wide", "cap" };
+-		unsigned int index = (order + i) % 4;
+-
+-		ret = trial(keys[index], index);
++	for (i = 0; i < 24; i++) {
++		unsigned int pair_id = i / 2;
++		bool second = i % 2;
++		bool wide = (pair_id + order + second) % 2;
++		char label[24];
++
++		window_ns = (pair_id < 8 ? 400 : 1000) * NSEC_PER_MSEC;
++		mr3_bench_min(wide ? 4 : 2);
++		snprintf(label, sizeof(label), "%s%u", wide ? "wide" : "spread", pair_id);
++		ret = trial(label, 0);
+ 		if (ret)
+ 			goto out;
+ 	}
+-#else
+-	for (i = 0; i < 3; i++) {
+-		static const char * const keys[] = { "one", "two", "three" };
+-
+-		ret = trial(keys[i], 0);
+-		if (ret)
+-			goto out;
+-	}
+-#endif
+ 	pr_info("MIX_PASS order=%d\n", order);
+ out:
+ #ifdef TRACE_TAIL

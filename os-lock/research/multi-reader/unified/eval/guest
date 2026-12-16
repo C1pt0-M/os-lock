@@ -1,0 +1,23 @@
+#!/bin/busybox sh
+set -eu
+export PATH=/bin
+/bin/busybox --install -s /bin
+trap 'rc=$?; echo GUEST_EXIT=$rc; poweroff -f' EXIT
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+run() {
+    insmod /rc.ko suite="$1" kind="$2" reliability_secs=2
+    rmmod rc
+}
+insmod /four.ko rounds=12
+rmmod four
+for s in 1 8 9 7; do run "$s" 2; done
+case ${ORDER:-0} in
+    0) set -- 0 1 2 ;;
+    1) set -- 1 2 0 ;;
+    2) set -- 2 0 1 ;;
+    *) exit 2 ;;
+esac
+for k do run 4 "$k"; done
+for k do run 3 "$k"; done
+echo B3_EVAL_DONE

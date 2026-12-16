@@ -1,0 +1,113 @@
+Probe ordinary reader and writer stalls on a private compact kernel.
+These counters and controls are only for the isolated QEMU comparison.
+---
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -16,6 +16,34 @@
+ #define MR3_BATCH 8
+ #define MR3_RETRIES 256
+ 
++/* Counters and controls only for the isolated test guest. */
++enum { SLOW, RGATE, WGATE, SCAN, VISIT, ENROL, DRAIN, WAIT, SPIN_OK, NSTAT };
++struct probe_stats {
++	u64 v[NSTAT];
++};
++static DEFINE_PER_CPU_ALIGNED(struct probe_stats, sample);
++static unsigned int read_budget, drain_budget;
++#define COUNT(x) this_cpu_inc(sample.v[x])
++
++void mr3_experiment(unsigned int rb, unsigned int db, u64 *stats);
++void mr3_experiment(unsigned int rb, unsigned int db, u64 *stats)
++{
++	int cpu, i;
++
++	/* Test harness calls only between trials, after all workers join. */
++	WRITE_ONCE(read_budget, rb);
++	WRITE_ONCE(drain_budget, db);
++	for_each_possible_cpu(cpu) {
++		struct probe_stats *p = per_cpu_ptr(&sample, cpu);
++
++		for (i = 0; i < NSTAT; i++) {
++			stats[i] += p->v[i];
++			p->v[i] = 0;
++		}
++	}
++}
++EXPORT_SYMBOL_GPL(mr3_experiment);
++
+ struct mr3_bucket {
+ 	raw_spinlock_t guard;
+ 	struct list_head readers;
+@@ -169,7 +197,7 @@
+ 	if (!MR3_RETRIES || num_online_cpus() < 2 ||
+ 	    atomic_read(&l->writers) >= 2)
+ 		return false;
+-	for (i = MR3_RETRIES; mr3_retry(l, i); i--) {
++	for (i = READ_ONCE(read_budget); mr3_retry(l, i); i--) {
+ 		if (!atomic_read(&l->writers) && !mr3_closed(l) &&
+ 		    mr3_admit(l, g, false))
+ 			return true;
+@@ -184,8 +212,10 @@
+ {
+ 	int ret;
+ 
++	COUNT(SLOW);
+ 	if (!interruptible && mr3_retry_read(l, g))
+ 		return 0;
++	COUNT(RGATE);
+ 	if (interruptible) {
+ 		ret = rt_mutex_lock_interruptible(&l->gate);
+ 		if (ret)
+@@ -310,6 +340,7 @@
+ 				/* No PI source is live until the first update. */
+ 				if (op == MR3_CANCEL)
+ 					continue;
++				COUNT(ENROL);
+ 				g->source.prio = MAX_PRIO;
+ 				g->source.next = NULL;
+ 				spin_lock(&q->lock);
+@@ -348,6 +379,8 @@
+ {
+ 	unsigned long left = *candidates, live = 0;
+ 
++	COUNT(SCAN);
++
+ 	if (op == MR3_CANCEL || prio < 0 || prio >= MAX_RT_PRIO)
+ 		prio = MAX_PRIO;
+ 	while (left) {
+@@ -360,6 +393,7 @@
+ #ifdef CONFIG_DEBUG_LOCK_ALLOC
+ 			WRITE_ONCE(l->visits, l->visits + 1);
+ #endif
++			COUNT(VISIT);
+ 			if (!mr3_visit(l, mr3_bucket_at(l, cpu), prio, op, q))
+ 				continue;
+ 			if (op == MR3_PROBE)
+@@ -441,6 +475,19 @@
+ 		if (!mr3_scan(l, prio, MR3_UPDATE, &candidates, &changed) ||
+ 		    mr3_empty(l, &changed))
+ 			break;
++		COUNT(DRAIN);
++		if (!interruptible && !rt_prio(prio) && num_online_cpus() > 1) {
++			unsigned int i = READ_ONCE(drain_budget);
++
++			while (i-- && !need_resched() && READ_ONCE(current->prio) == prio) {
++				if (!READ_ONCE(l->pending) && mr3_empty(l, &changed)) {
++					COUNT(SPIN_OK);
++					return 0;
++				}
++				cpu_relax();
++			}
++		}
++		COUNT(WAIT);
+ 		if (mr3_wait(l, prio, interruptible, &changed)) {
+ 			mr3_scan(l, MAX_PRIO, MR3_CANCEL, &candidates,
+ 				 &changed);
+@@ -488,6 +535,7 @@
+ 		goto drain;
+ 	}
+ 
++	COUNT(WGATE);
+ 	atomic_inc(&l->writers);
+ 	if (interruptible) {
+ 		ret = rt_mutex_lock_interruptible(&l->gate);

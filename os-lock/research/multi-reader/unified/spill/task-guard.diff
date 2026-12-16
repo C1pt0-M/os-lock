@@ -1,0 +1,190 @@
+Provide per-task reader PI after exhausting the paired MR pool.
+Use the existing MR bucket and cancellation protocols. Deeper
+acquisitions can supply a stable, zero-initialized guard.
+Apply on top of the compact paired MR patch.
+---
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -648,6 +648,21 @@
+ 	/* Immutable registry CPU while linked. Uses existing padding. */
+ 	unsigned int bucket_cpu;
+ };
++
++struct rwlock_mr3;
++struct wait_queue_head;
++struct mr3_link {
++	struct list_head list;
++	struct rwlock_mr3 *lock;
++};
++
++/* One stable, caller-owned guard per acquisition, through same-task unlock. */
++struct mr3_guard {
++	struct mr3_link link;
++	struct task_struct *owner;
++	struct rw_mr_source source;
++	struct wait_queue_head *drain;	/* bucket-locked, NULL until enrolled */
++};
+ #endif
+ 
+ struct task_struct {
+@@ -1393,6 +1408,10 @@
+ 	struct callback_head		mce_kill_me;
+ 	int				mce_count;
+ #endif
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++	/* Dedicated to one simultaneous allocation failure beyond the pool. */
++	struct mr3_guard		paired_spill;
++#endif
+ 
+ 	/*
+ 	 * New fields for task_struct should be added above here, so that
+--- a/include/linux/rwlock_mr3.h
++++ b/include/linux/rwlock_mr3.h
+@@ -25,19 +25,6 @@
+ 	return atomic_long_read(&l->admission) & MR3_CLOSED;
+ }
+ 
+-struct mr3_link {
+-	struct list_head list;
+-	struct rwlock_mr3 *lock;
+-};
+-
+-/* One stable, caller-owned guard per acquisition, through same-task unlock. */
+-struct mr3_guard {
+-	struct mr3_link link;
+-	struct task_struct *owner;
+-	struct rw_mr_source source;
+-	wait_queue_head_t *drain;	/* bucket-locked, NULL until enrolled */
+-};
+-
+ void mr3_init(struct rwlock_mr3 *l);
+ void mr3_read_lock(struct rwlock_mr3 *l, struct mr3_guard *g);
+ int mr3_read_trylock(struct rwlock_mr3 *l, struct mr3_guard *g);
+--- a/include/linux/rwlock_pi.h
++++ b/include/linux/rwlock_pi.h
+@@ -83,6 +83,10 @@
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+ void paired_mr_free_cache(struct task_struct *task);
+ int paired_mr_read_interruptible(struct rwlock_pi_pair *pair);
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++int paired_mr_read_guarded(struct rwlock_pi_pair *pair, struct mr3_guard *guard);
++int paired_mr_release_guarded(struct rwlock_pi_pair *pair, struct mr3_guard *guard);
++#endif
+ int paired_mr_read_release(struct rwlock_pi_pair *pair);
+ int paired_mr_write_release(struct rwlock_pi_pair *pair);
+ int paired_mr_write_interruptible(struct rwlock_pi_pair *pair);
+--- a/kernel/Kconfig.locks
++++ b/kernel/Kconfig.locks
+@@ -311,6 +311,17 @@
+ 	  individual donation. Try-read can fail without a record.
+ 	  Changes task_struct and the paired layout. Rebuild all modules.
+ 
++config RWLOCK_PI_PAIRED_SPILL
++	bool "Keep one task-local guard when the shared MR pool is exhausted"
++	depends on RWLOCK_PI_PAIRED_MR
++	default n
++	help
++	  Reserve a guard per task. When neither a cache entry, a heap
++	  allocation nor a shared emergency record is available, one
++	  additional read per task can still take part in reader PI.
++	  For deeper exhaustion use the caller-owned guard API. This
++	  changes task_struct and requires rebuilding all modules.
++
+ config RWLOCK_PI_PAIRED_MR_TEST
+ 	bool "Enable fault injection for paired MR reader allocations"
+ 	depends on RWLOCK_PI_PAIRED_MR
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -893,6 +893,10 @@
+ 	/* Never share the parent's list, even on fork error paths. */
+ 	tsk->paired_readers = NULL;
+ 	tsk->paired_counted = 0;
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++	/* The child must never inherit a live registry link. */
++	memset(&tsk->paired_spill, 0, sizeof(tsk->paired_spill));
++#endif
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
+ 	tsk->paired_fail_alloc = false;
+ #endif
+--- a/kernel/locking/rwlock_paired_mr.h
++++ b/kernel/locking/rwlock_paired_mr.h
+@@ -33,6 +33,9 @@
+ 	/* An active guard is not an idle allocation. A reserve slot is
+ 	 * never heap memory. Neither may be passed to kfree here.
+ 	 */
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++	WARN_ON_ONCE(task->paired_spill.owner);
++#endif
+ 	if (WARN_ON_ONCE(task->paired_counted ||
+ 			 (r && (pair_borrowed(r) || r->guard.owner || r->next))))
+ 		return;
+@@ -116,6 +119,39 @@
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++/*
++ * Beyond the shared reserve one simultaneous read per task stays
++ * visible to MR. A deeper acquisition can bring its own zeroed guard.
++ * Neither kind of guard belongs to the heap list or to the shared pool.
++ */
++int paired_mr_read_guarded(struct rwlock_pi_pair *p, struct mr3_guard *g)
++{
++	if (!p || !g || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	if (g->owner)
++		return -EBUSY;
++	return mr3_read_lock_interruptible(&p->backend, g);
++}
++EXPORT_SYMBOL_GPL(paired_mr_read_guarded);
++
++int paired_mr_release_guarded(struct rwlock_pi_pair *p, struct mr3_guard *g)
++{
++	if (!p || !g || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	if (g->owner != current || g->link.lock != &p->backend ||
++	    g->source.bucket_cpu >= nr_cpu_ids)
++		return -EPERM;
++	mr3_read_unlock(&p->backend, g);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(paired_mr_release_guarded);
++#endif
++
+ enum pair_mode { PAIR_BLOCK, PAIR_SIGNAL, PAIR_TRY };
+ 
+ /* Use errno convention internally, including for the try path. */
+@@ -130,6 +166,16 @@
+ 		if (mode == PAIR_TRY)
+ 			return -EBUSY;
+ 		r = pair_borrow();
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++		if (!r && !current->paired_spill.owner) {
++			struct mr3_guard *g = &current->paired_spill;
++
++			if (mode == PAIR_SIGNAL)
++				return mr3_read_lock_interruptible(&p->backend, g);
++			mr3_read_lock(&p->backend, g);
++			return 0;
++		}
++#endif
+ 		if (!r)
+ 			return pair_counted_read(p, mode == PAIR_SIGNAL);
+ 	}
+@@ -205,6 +251,12 @@
+ 		r = *link;
+ 	}
+ 
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++	if (current->paired_spill.owner &&
++	    current->paired_spill.link.lock == &p->backend)
++		return paired_mr_release_guarded(p, &current->paired_spill);
++#endif
++
+ 	/*
+ 	 * A task with no fallback reads must never consume somebody
+ 	 * else's count. The last-resort counter is not an owner list.

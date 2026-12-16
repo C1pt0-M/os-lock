@@ -2,6 +2,12 @@
 
 面向计算机系统能力大赛 OS 锁赛题：在 Linux stable `3a323bc22`（5.10.274）上，为内核 **Mutex、rwsem、rwlock** 提供按锁选用的优先级继承（PI）。首版内核与测试源码冻结于 `290d0b5b8`；`gitee-work` 上的 rwlock PI 正式交付见下文。`CONFIG_MUTEX_PI`、`CONFIG_RWSEM_PI`、`CONFIG_RWLOCK_PI` 独立、默认关闭；打开开关只提供能力，不替换现有锁。它不是 PREEMPT_RT，也不承诺硬实时或生产环境的最坏时延。
 
+## 比赛复现入口
+
+请先看 [RC1 构建、场景矩阵与验收](os-lock/CONTEST.md)。默认使用 core 三锁配置。快速验证包含 60 项场景检查，完整验收增加原生对照、混合负载、跨锁链和取消。多读者实时捐赠单独提供 mr 扩展。两套配置都可以在没有 KVM 的环境用 TCG 做功能验证。
+
+可选的 [RC2 候选构建与真机验证](os-lock/rc2/README.md) 包含 B3 + MR 批量交接、固定重试对照及锁依赖调试版。RC1 入口保持不变。
+
 ## 架构与代码地图
 
 ```text

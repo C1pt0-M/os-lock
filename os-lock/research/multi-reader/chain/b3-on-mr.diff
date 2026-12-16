@@ -1,0 +1,347 @@
+--- a/include/linux/rwlock_types.h
++++ b/include/linux/rwlock_types.h
+@@ -9,7 +9,17 @@
+  * Released under the General Public License (GPL).
+  */
+ typedef struct {
++#ifdef CONFIG_RWLOCK_PI_PAIRED
++	union {
++		arch_rwlock_t raw_lock;
++		/* Preserve native 4-byte alignment. Pairs are 16-byte aligned. */
++		struct {
++			unsigned long cookie;
++		} __packed paired;
++	};
++#else
+ 	arch_rwlock_t raw_lock;
++#endif
+ #ifdef CONFIG_DEBUG_SPINLOCK
+ 	unsigned int magic, owner_cpu;
+ 	void *owner;
+--- a/include/linux/rwlock.h
++++ b/include/linux/rwlock.h
+@@ -64,23 +64,102 @@
+  * regardless of whether CONFIG_SMP or CONFIG_PREEMPT are set. The various
+  * methods are defined as nops in the case they are not required.
+  */
+-#define read_trylock(lock)	__cond_lock(lock, _raw_read_trylock(lock))
+-#define write_trylock(lock)	__cond_lock(lock, _raw_write_trylock(lock))
+-
+-#define write_lock(lock)	_raw_write_lock(lock)
+-#define read_lock(lock)		_raw_read_lock(lock)
++/*
++ * An explicit spin-only declaration is the proof used by the compiler.
++ * A plain rwlock_t pointer can also name a pair front. Never infer a
++ * native lock from its address, alignment or __builtin_object_size().
++ */
++struct rwlock_pi_pair;
++typedef struct {
++	rwlock_t base;
++} rwlock_native_t;
++
++#define DEFINE_NATIVE_RWLOCK(x) \
++	rwlock_native_t x = { .base = __RW_LOCK_UNLOCKED(x.base) }
++#define rwlock_init_native(p) rwlock_init(&(p)->base)
++
++#define __rw_is_native(l) __same_type((l), rwlock_native_t *)
++#define __rw_is_pair(l) __same_type((l), struct rwlock_pi_pair *)
++/* Both wrapper types start with rwlock_t. Evaluate l exactly once. */
++#define __rw_base(l) __builtin_choose_expr(__rw_is_native(l) || \
++		__rw_is_pair(l), (rwlock_t *)(l), (l))
++
++#ifdef CONFIG_RWLOCK_PI_PAIRED
++/*
++ * A live x86 qrwlock has wlocked == 0 or 0xff, even with waiters.
++ * Treat every other value as untrusted until the address check succeeds.
++ * Pairs are 16-byte aligned. Low nibble 0101 is two bits away from both
++ * native encodings. The cookie is compared as an integer, never followed.
++ */
++#define RWLOCK_PAIR_COOKIE(l) ((unsigned long)(l) + 5UL)
++
++static __always_inline bool rwlock_needs_validation(const rwlock_t *lock)
++{
++	u8 state = READ_ONCE(lock->raw_lock.wlocked);
++
++	return (u8)(state + 1) > 1;
++}
++
++/* Only call on a non-native candidate. No backend access here. */
++static __always_inline bool rwlock_pair_valid(const rwlock_t *lock)
++{
++	return !((unsigned long)lock & 15) &&
++	       READ_ONCE(lock->paired.cookie) == RWLOCK_PAIR_COOKIE(lock);
++}
++
++void paired_read_lock(rwlock_t *lock) __acquires(lock);
++void paired_write_lock(rwlock_t *lock) __acquires(lock);
++int paired_read_trylock(rwlock_t *lock);
++int paired_write_trylock(rwlock_t *lock);
++void paired_read_unlock(rwlock_t *lock) __releases(lock);
++void paired_write_unlock(rwlock_t *lock) __releases(lock);
++
++/* Keep the original wrappers for debug instrumentation and lockbreak. */
++#if defined(CONFIG_DEBUG_SPINLOCK) || defined(CONFIG_DEBUG_LOCK_ALLOC) || \
++	defined(CONFIG_GENERIC_LOCKBREAK) || defined(CONFIG_LOCK_STAT)
++#define __rw_plain(op, l) _raw_##op(l)
++#else
++#define __rw_plain(op, l) __raw_##op(l)
++#endif
++
++/* Known pairs still validate their entire cookie in paired_*(). */
++#define __rw_select(l, op) ({						\
++	rwlock_t *__rw_obj = __rw_base(l);				\
++	if (__rw_is_native(l) && IS_ENABLED(CONFIG_DEBUG_SPINLOCK))	\
++		BUG_ON(rwlock_needs_validation(__rw_obj));		\
++	__rw_is_pair(l) || (!__rw_is_native(l) &&			\
++		unlikely(rwlock_needs_validation(__rw_obj))) ?		\
++		paired_##op(__rw_obj) : __rw_plain(op, __rw_obj);	\
++})
++#define __rw_native(l) ({						\
++	rwlock_t *__native_obj = __rw_base(l);				\
++	BUILD_BUG_ON(__rw_is_pair(l));					\
++	if (!__rw_is_native(l) || IS_ENABLED(CONFIG_DEBUG_SPINLOCK))	\
++		BUG_ON(rwlock_needs_validation(__native_obj));		\
++	__native_obj;							\
++})
++#else
++#define __rw_select(l, op) _raw_##op(__rw_base(l))
++#define __rw_native(l) __builtin_choose_expr(__rw_is_native(l), (rwlock_t *)(l), (l))
++#endif
++
++#define read_trylock(lock)	__cond_lock(lock, __rw_select(lock, read_trylock))
++#define write_trylock(lock)	__cond_lock(lock, __rw_select(lock, write_trylock))
++
++#define write_lock(lock)	__rw_select(lock, write_lock)
++#define read_lock(lock)		__rw_select(lock, read_lock)
+ 
+ #if defined(CONFIG_SMP) || defined(CONFIG_DEBUG_SPINLOCK)
+ 
+ #define read_lock_irqsave(lock, flags)			\
+ 	do {						\
+ 		typecheck(unsigned long, flags);	\
+-		flags = _raw_read_lock_irqsave(lock);	\
++		flags = _raw_read_lock_irqsave(__rw_native(lock));	\
+ 	} while (0)
+ #define write_lock_irqsave(lock, flags)			\
+ 	do {						\
+ 		typecheck(unsigned long, flags);	\
+-		flags = _raw_write_lock_irqsave(lock);	\
++		flags = _raw_write_lock_irqsave(__rw_native(lock));	\
+ 	} while (0)
+ 
+ #else
+@@ -88,43 +167,43 @@
+ #define read_lock_irqsave(lock, flags)			\
+ 	do {						\
+ 		typecheck(unsigned long, flags);	\
+-		_raw_read_lock_irqsave(lock, flags);	\
++		_raw_read_lock_irqsave(__rw_native(lock), flags);	\
+ 	} while (0)
+ #define write_lock_irqsave(lock, flags)			\
+ 	do {						\
+ 		typecheck(unsigned long, flags);	\
+-		_raw_write_lock_irqsave(lock, flags);	\
+-	} while (0)
+-
+-#endif
+-
+-#define read_lock_irq(lock)		_raw_read_lock_irq(lock)
+-#define read_lock_bh(lock)		_raw_read_lock_bh(lock)
+-#define write_lock_irq(lock)		_raw_write_lock_irq(lock)
+-#define write_lock_bh(lock)		_raw_write_lock_bh(lock)
+-#define read_unlock(lock)		_raw_read_unlock(lock)
+-#define write_unlock(lock)		_raw_write_unlock(lock)
+-#define read_unlock_irq(lock)		_raw_read_unlock_irq(lock)
+-#define write_unlock_irq(lock)		_raw_write_unlock_irq(lock)
++		_raw_write_lock_irqsave(__rw_native(lock), flags);	\
++	} while (0)
++
++#endif
++
++#define read_lock_irq(lock)		_raw_read_lock_irq(__rw_native(lock))
++#define read_lock_bh(lock)		_raw_read_lock_bh(__rw_native(lock))
++#define write_lock_irq(lock)		_raw_write_lock_irq(__rw_native(lock))
++#define write_lock_bh(lock)		_raw_write_lock_bh(__rw_native(lock))
++#define read_unlock(lock)		__rw_select(lock, read_unlock)
++#define write_unlock(lock)		__rw_select(lock, write_unlock)
++#define read_unlock_irq(lock)		_raw_read_unlock_irq(__rw_native(lock))
++#define write_unlock_irq(lock)		_raw_write_unlock_irq(__rw_native(lock))
+ 
+ #define read_unlock_irqrestore(lock, flags)			\
+ 	do {							\
+ 		typecheck(unsigned long, flags);		\
+-		_raw_read_unlock_irqrestore(lock, flags);	\
+-	} while (0)
+-#define read_unlock_bh(lock)		_raw_read_unlock_bh(lock)
++		_raw_read_unlock_irqrestore(__rw_native(lock), flags);	\
++	} while (0)
++#define read_unlock_bh(lock)		_raw_read_unlock_bh(__rw_native(lock))
+ 
+ #define write_unlock_irqrestore(lock, flags)		\
+ 	do {						\
+ 		typecheck(unsigned long, flags);	\
+-		_raw_write_unlock_irqrestore(lock, flags);	\
+-	} while (0)
+-#define write_unlock_bh(lock)		_raw_write_unlock_bh(lock)
++		_raw_write_unlock_irqrestore(__rw_native(lock), flags);	\
++	} while (0)
++#define write_unlock_bh(lock)		_raw_write_unlock_bh(__rw_native(lock))
+ 
+ #define write_trylock_irqsave(lock, flags) \
+ ({ \
+ 	local_irq_save(flags); \
+-	write_trylock(lock) ? \
++	__cond_lock(lock, _raw_write_trylock(__rw_native(lock))) ? \
+ 	1 : ({ local_irq_restore(flags); 0; }); \
+ })
+ 
+--- a/include/linux/rwlock_pi.h
++++ b/include/linux/rwlock_pi.h
+@@ -55,4 +55,38 @@
+ #define pi_read_unlock(lock) read_unlock(lock)
+ #define pi_write_unlock(lock) write_unlock(lock)
+ #endif
++
++/*
++ * Initialize before publication. Never copy a live pair or its front,
++ * switch its mode, or reclaim it while any caller can reach it.
++ * With dispatch disabled the front has native spin semantics.
++ */
++struct rwlock_pi_pair {
++	rwlock_t front;
++#ifdef CONFIG_RWLOCK_PI_PAIRED
++	rwlock_pi_t backend;
++} __aligned(16);
++#else
++};
+ #endif
++
++#ifdef CONFIG_RWLOCK_PI_PAIRED
++#define __RWLOCK_PAIR_INITIALIZER(name) {				\
++	.front.paired.cookie = RWLOCK_PAIR_COOKIE(&(name).front),	\
++	.backend = __RWLOCK_PI_UNLOCKED(name.backend),			\
++}
++
++void __rwlock_init_paired(struct rwlock_pi_pair *pair, const char *name,
++			  struct lock_class_key *key);
++#define rwlock_init_paired(p) do {					\
++	static struct lock_class_key __key;				\
++	BUILD_BUG_ON(!__same_type(*(p), struct rwlock_pi_pair));	\
++	__rwlock_init_paired((p), #p, &__key);				\
++} while (0)
++#else
++#define __RWLOCK_PAIR_INITIALIZER(name) { .front = __RW_LOCK_UNLOCKED(name.front) }
++#define rwlock_init_paired(p) rwlock_init(&(p)->front)
++#endif
++#define DEFINE_PAIRED_RWLOCK(name) \
++	struct rwlock_pi_pair name = __RWLOCK_PAIR_INITIALIZER(name)
++#endif
+--- a/kernel/Kconfig.locks
++++ b/kernel/Kconfig.locks
+@@ -270,6 +270,23 @@
+ 	  Without this option the type and six operations map to native rwlock_t;
+ 	  callers must also obey native non-sleeping critical-section rules.
+ 
++config RWLOCK_PI_PAIRED
++	bool "Experimental paired PI dispatch for x86-64 rwlock_t"
++	depends on RWLOCK_PI && X86_64 && SMP && QUEUED_RWLOCKS && QUEUED_SPINLOCKS
++	default n
++	help
++	  Allow the six basic rwlock operations on the front member of
++	  struct rwlock_pi_pair to use a co-located sleeping PI backend.
++	  The generic rwlock_t pointer path retains a byte check. Audited
++	  spin-only objects may use DEFINE_NATIVE_RWLOCK to avoid that
++	  check in non-debug builds. A pointer to a full pair enters the
++	  PI path directly, still checking its address-bound cookie.
++	  The paired object must remain at its original 16-byte aligned
++	  address from initialization until all users have stopped.
++	  Only explicitly paired locks in sleepable task context qualify.
++	  Never use raw, architecture, IRQ or BH operations on a pair.
++	  Rebuild all modules. Say N unless testing the experiment.
++
+ config RWLOCK_PI_MULTI
+ 	bool "Experimental reader donation for sleepable task locks"
+ 	depends on X86_64 && SMP && IRQ_WORK && RWLOCK_PI
+--- a/kernel/locking/rwlock_pi.c
++++ b/kernel/locking/rwlock_pi.c
+@@ -104,3 +104,80 @@
+ 	rwbase_pi_write_release(&lock->readers, &lock->gate, false);
+ }
+ EXPORT_SYMBOL(pi_write_unlock);
++
++#ifdef CONFIG_RWLOCK_PI_PAIRED
++void __rwlock_init_paired(struct rwlock_pi_pair *pair, const char *name,
++			  struct lock_class_key *key)
++{
++	BUILD_BUG_ON(offsetof(struct rwlock_pi_pair, front));
++	BUILD_BUG_ON(offsetof(rwlock_native_t, base));
++	BUILD_BUG_ON(sizeof(rwlock_native_t) != sizeof(rwlock_t));
++	BUILD_BUG_ON(__alignof__(rwlock_native_t) != __alignof__(rwlock_t));
++	BUILD_BUG_ON(offsetof(arch_rwlock_t, wlocked) != 0);
++	BUILD_BUG_ON(_QW_LOCKED != 0xff || _QW_WAITING != 0x100 ||
++		     _QR_BIAS != 0x200);
++	BUILD_BUG_ON(sizeof(arch_rwlock_t) != sizeof(unsigned long));
++	BUILD_BUG_ON(offsetof(rwlock_t, paired.cookie) != 0);
++	BUILD_BUG_ON(__alignof__(struct rwlock_pi_pair) < 16);
++	BUG_ON((unsigned long)pair & 15);
++	__rwlock_init_pi(&pair->backend, name, key);
++	WRITE_ONCE(pair->front.paired.cookie, RWLOCK_PAIR_COOKIE(&pair->front));
++}
++EXPORT_SYMBOL(__rwlock_init_paired);
++
++static __always_inline rwlock_pi_t *paired_candidate(rwlock_t *lock)
++{
++	/* Check within the front before deriving the backend address. */
++	if (unlikely(!rwlock_pair_valid(lock)))
++		return NULL;
++	return &container_of(lock, struct rwlock_pi_pair, front)->backend;
++}
++
++static __always_inline rwlock_pi_t *paired_backend(rwlock_t *lock)
++{
++	rwlock_pi_t *backend = paired_candidate(lock);
++
++	BUG_ON(!backend);
++	return backend;
++}
++
++void paired_read_lock(rwlock_t *lock)
++{
++	pi_read_lock(paired_backend(lock));
++}
++EXPORT_SYMBOL(paired_read_lock);
++
++void paired_write_lock(rwlock_t *lock)
++{
++	pi_write_lock(paired_backend(lock));
++}
++EXPORT_SYMBOL(paired_write_lock);
++
++int paired_read_trylock(rwlock_t *lock)
++{
++	rwlock_pi_t *backend = paired_candidate(lock);
++
++	return backend ? pi_read_trylock(backend) : 0;
++}
++EXPORT_SYMBOL(paired_read_trylock);
++
++int paired_write_trylock(rwlock_t *lock)
++{
++	rwlock_pi_t *backend = paired_candidate(lock);
++
++	return backend ? pi_write_trylock(backend) : 0;
++}
++EXPORT_SYMBOL(paired_write_trylock);
++
++void paired_read_unlock(rwlock_t *lock)
++{
++	pi_read_unlock(paired_backend(lock));
++}
++EXPORT_SYMBOL(paired_read_unlock);
++
++void paired_write_unlock(rwlock_t *lock)
++{
++	pi_write_unlock(paired_backend(lock));
++}
++EXPORT_SYMBOL(paired_write_unlock);
++#endif

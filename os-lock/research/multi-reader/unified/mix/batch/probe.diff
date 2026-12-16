@@ -1,0 +1,104 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -206,14 +206,58 @@
+ 	return false;
+ }
+ 
++/* Test guest only. Export and reset after all threads have exited. */
++enum { FAST, GATE, PEER, SLEEP, ANNOUNCE, ENROL, HIST, NR = HIST + 8 };
++struct batch_counts {
++	u64 v[NR];
++};
++
++static DEFINE_PER_CPU_ALIGNED(struct batch_counts, records);
++static unsigned int peers = 7;
++
++void mr3_batch_stats(unsigned int limit, u64 *values);
++void mr3_batch_stats(unsigned int limit, u64 *values)
++{
++	int cpu, i;
++
++	if (limit <= 7)
++		WRITE_ONCE(peers, limit);
++	for_each_possible_cpu(cpu) {
++		struct batch_counts *c = per_cpu_ptr(&records, cpu);
++
++		for (i = 0; i < NR; i++) {
++			values[i] += c->v[i];
++			c->v[i] = 0;
++		}
++	}
++}
++EXPORT_SYMBOL_GPL(mr3_batch_stats);
++
++static void record_reader(unsigned int mode, unsigned long before, int extra)
++{
++	struct batch_counts *c;
++
++	preempt_disable();
++	c = this_cpu_ptr(&records);
++	c->v[mode]++;
++	c->v[SLEEP] += before != current->nvcsw;
++	if (mode == GATE)
++		c->v[HIST + extra]++;
++	preempt_enable();
++}
++
+ /* Share the infrequent gate path without duplicating it in each caller. */
+ static noinline int mr3_read_slow(struct rwlock_mr3 *l, struct mr3_guard *g,
+ 				 bool interruptible)
+ {
+-	int ret;
+-
+-	if (!interruptible && mr3_retry_read(l, g))
++	int ret, extra = 0;
++	unsigned long before;
++
++	if (!interruptible && mr3_retry_read(l, g)) {
++		this_cpu_inc(records.v[FAST]);
+ 		return 0;
++	}
++	before = current->nvcsw;
+ 	if (interruptible) {
+ 		ret = rt_mutex_lock_interruptible(&l->gate);
+ 		if (ret)
+@@ -221,11 +265,13 @@
+ 	} else if (rt_prio(READ_ONCE(current->prio))) {
+ 		rt_mutex_lock(&l->gate);
+ 	} else if (!rt_mutex_mr_enter(&l->gate, g)) {
++		record_reader(PEER, before, 0);
+ 		return 0;
+ 	}
+ 	mr3_admit(l, g, true);
+ 	if (!interruptible && !rt_prio(READ_ONCE(current->prio)))
+-		rt_mutex_mr_grant(l, 7);
++		extra = rt_mutex_mr_grant(l, READ_ONCE(peers));
++	record_reader(GATE, before, extra);
+ 	rt_mutex_unlock(&l->gate);
+ 	return 0;
+ }
+@@ -235,6 +281,8 @@
+ 	mr_context();
+ 	if (unlikely(!mr3_admit(l, g, false)))
+ 		mr3_read_slow(l, g, false);
++	else
++		this_cpu_inc(records.v[FAST]);
+ }
+ EXPORT_SYMBOL_GPL(mr3_read_lock);
+ 
+@@ -348,6 +396,7 @@
+ 				WRITE_ONCE(l->pending, l->pending + 1);
+ 				spin_unlock(&q->lock);
+ 				g->drain = q;
++				this_cpu_inc(records.v[ENROL]);
+ 			}
+ 			if (mr_set(g->owner, &g->source, prio))
+ 				targets[n++] = get_task_struct(g->owner);
+@@ -520,6 +569,7 @@
+ 		goto drain;
+ 	}
+ 
++	this_cpu_inc(records.v[ANNOUNCE]);
+ 	atomic_inc(&l->writers);
+ 	if (interruptible) {
+ 		ret = rt_mutex_lock_interruptible(&l->gate);

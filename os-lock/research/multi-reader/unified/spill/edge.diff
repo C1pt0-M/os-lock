@@ -1,0 +1,254 @@
+--- a/edge.c
++++ b/edge.c
+@@ -15,13 +15,18 @@
+ #define NORMAL 12
+ #define SPARES 8
+ #define TRACKED (NORMAL + SPARES)
+-#define READERS (TRACKED + 2)
++#define BURST_SIZE 64
++#define READERS (mode == BURST ? BURST_SIZE : TRACKED + 2)
+ #define CANCEL READERS
+ #define LAST_WRITER (READERS + 1)
+ #define WORKERS (READERS + 2)
+ #define DEPTH 9
+ 
+ static DEFINE_PAIRED_RWLOCK(shared);
++static DEFINE_PAIRED_RWLOCK(other);
++enum pressure_mode { SINGLE_FAIL, DOUBLE_FAIL, CALLER_GUARD, BURST };
++static enum pressure_mode mode;
++static const char *const modes[] = { "single", "double", "guarded", "burst" };
+ static struct rwlock_pi_pair nest[DEPTH];
+ static atomic_t live = ATOMIC_INIT(0);
+ static atomic_t errors = ATOMIC_INIT(0);
+@@ -33,7 +38,9 @@
+ 	struct completion ready, drop, done;
+ 	int rc;
+ };
+-static struct worker workers[WORKERS];
++static struct worker workers[BURST_SIZE + 2];
++static DECLARE_COMPLETION(begin_burst);
++static atomic_t local_records = ATOMIC_INIT(0);
+ 
+ #define CHECK(c) do { if (!(c)) { \
+ 	pr_err("EDGE_FAIL L%d %s\n", __LINE__, #c); return -EINVAL; \
+@@ -54,16 +61,66 @@
+ {
+ 	struct worker *t = arg;
+ 	int i = t - workers;
++	struct mr3_guard g = { };
++	bool supplied = mode == CALLER_GUARD && i >= TRACKED;
+ 
+ 	verify_actor(!current->paired_readers && !current->paired_fail_alloc &&
+ 		     !current->paired_counted);
+-	if (i < READERS) {
++	if (mode == BURST && i < READERS) {
++		wait_for_completion(&begin_burst);
++		current->paired_fail_alloc = true;
++		read_lock(&shared);
++		verify_actor(!current->paired_fail_alloc && !current->paired_counted);
++		if (current->paired_spill.owner == current) {
++			verify_actor(!current->paired_readers &&
++				     current->paired_spill.link.lock == &shared.backend);
++			atomic_inc(&local_records);
++		} else {
++			verify_actor(!!current->paired_readers);
++		}
++		atomic_inc(&live);
++		complete(&t->ready);
++		wait_for_completion(&t->drop);
++		atomic_dec(&live);
++		read_unlock(&shared.front);
++		verify_actor(!current->paired_readers && !current->paired_spill.owner);
++	} else if (i < READERS) {
++		if (mode != SINGLE_FAIL && i >= TRACKED) {
++			current->paired_fail_alloc = true;
++			read_lock(&other);
++			verify_actor(current->paired_spill.owner == current &&
++				     current->paired_spill.link.lock == &other.backend);
++		}
+ 		if (i >= NORMAL)
+ 			current->paired_fail_alloc = true;
+-		read_lock(&shared.front);
+-		verify_actor(!current->paired_fail_alloc);
+-		verify_actor(current->paired_counted == (i >= TRACKED));
+-		if (i >= TRACKED) {
++		if (supplied) {
++			/* The guard must not even attempt an allocation. */
++			t->rc = paired_mr_read_guarded(&shared, &g);
++			if (t->rc) {
++				atomic_inc(&errors);
++				read_unlock(&other);
++				complete(&t->ready);
++				complete(&t->done);
++				return 0;
++			}
++			verify_actor(current->paired_fail_alloc && g.owner == current &&
++				     g.link.lock == &shared.backend);
++			current->paired_fail_alloc = false;
++			verify_actor(paired_mr_read_guarded(&shared, &g) == -EBUSY);
++			verify_actor(paired_mr_release_guarded(&other, &g) == -EPERM);
++		} else {
++			read_lock(&shared.front);
++			verify_actor(!current->paired_fail_alloc);
++		}
++		verify_actor(current->paired_counted == (mode == DOUBLE_FAIL && i >= TRACKED));
++		if (i >= TRACKED && mode == SINGLE_FAIL) {
++			verify_actor(current->paired_spill.owner == current &&
++				     current->paired_spill.link.lock == &shared.backend);
++			verify_actor(!current->paired_readers);
++		}
++		if (i < TRACKED)
++			verify_actor(!current->paired_spill.owner);
++		if (mode == DOUBLE_FAIL && i >= TRACKED) {
+ 			/* A local count cannot justify underflow on another lock. */
+ 			verify_actor(paired_mr_read_release(&nest[0]) == -EPERM);
+ 			verify_actor(current->paired_counted == 1);
+@@ -72,8 +129,15 @@
+ 		complete(&t->ready);
+ 		wait_for_completion(&t->drop);
+ 		atomic_dec(&live);
+-		read_unlock(&shared);
+-		verify_actor(!current->paired_counted);
++		if (supplied) {
++			verify_actor(!paired_mr_release_guarded(&shared, &g));
++			verify_actor(paired_mr_release_guarded(&shared, &g) == -EPERM);
++		} else {
++			read_unlock(&shared);
++		}
++		if (mode != SINGLE_FAIL && i >= TRACKED)
++			read_unlock(&other);
++		verify_actor(!current->paired_counted && !current->paired_spill.owner);
+ 		if (i >= NORMAL)
+ 			verify_actor(!current->paired_readers);
+ 	} else {
+@@ -108,7 +172,8 @@
+ 	t->task = get_task_struct(p);
+ 	kthread_bind(p, cpumask_local_spread(i, NUMA_NO_NODE));
+ 	wake_up_process(p);
+-	WAIT(i, ready);
++	if (mode != BURST || i >= READERS)
++		WAIT(i, ready);
+ 	return 0;
+ }
+ 
+@@ -135,12 +200,80 @@
+ 		!completion_done(&workers[id].done);
+ }
+ 
++static void observe_pressure(void)
++{
++	int i, boosted = 0;
++
++	for (i = 0; i < READERS; i++)
++		if (READ_ONCE(TASK(i)->prio) == 49 && READ_ONCE(TASK(i)->mr_sources))
++			boosted++;
++	pr_info("OVERFLOW %s live=%d pending=%u boosted=%d counted=%d last=%d,%d\n",
++		modes[mode], atomic_read(&live), READ_ONCE(shared.backend.pending),
++		boosted, atomic_read(&shared.untracked), READ_ONCE(TASK(READERS - 2)->prio),
++		READ_ONCE(TASK(READERS - 1)->prio));
++}
++
++static bool donated(int n)
++{
++	int i;
++
++	if (READ_ONCE(shared.backend.pending) != n)
++		return false;
++	for (i = 0; i < n; i++)
++		if (READ_ONCE(TASK(i)->prio) != 49 || !READ_ONCE(TASK(i)->mr_sources))
++			return false;
++	return true;
++}
++
++/* All active readers must keep their donations until release,
++ * even after the writer cancels and a second writer arrives.
++ */
++static int spill_only(void)
++{
++	int i;
++
++	CHECK(!atomic_read(&shared.untracked) && atomic_read(&live) == READERS);
++	CHECK(!start_worker(CANCEL));
++	UNTIL(donated(READERS) && READ_ONCE(TASK(CANCEL)->mr_notify));
++	observe_pressure();
++	CHECK(!read_trylock(&shared) && !write_trylock(&shared));
++	CHECK(!send_sig(SIGKILL, TASK(CANCEL), 1));
++	WAIT(CANCEL, done);
++	CHECK(workers[CANCEL].rc == -EINTR && !mr3_closed(&shared.backend));
++	CHECK(!READ_ONCE(shared.backend.pending));
++	for (i = 0; i < READERS; i++)
++		CHECK(READ_ONCE(TASK(i)->prio) == 120 && !READ_ONCE(TASK(i)->mr_sources));
++	CHECK(!start_worker(LAST_WRITER));
++	UNTIL(donated(READERS) && READ_ONCE(TASK(LAST_WRITER)->mr_notify));
++	for (i = 0; i < READERS; i++) {
++		CHECK(READ_ONCE(shared.backend.pending) == READERS - i);
++		CHECK(READ_ONCE(TASK(i)->prio) == 49 && READ_ONCE(TASK(i)->mr_sources));
++		CHECK(!completion_done(&workers[LAST_WRITER].done));
++		complete(&workers[i].drop);
++		WAIT(i, done);
++	}
++	WAIT(LAST_WRITER, done);
++	CHECK(!atomic_read(&shared.untracked) && !atomic_read(&live));
++	CHECK(!shared.backend.pending && !mr3_closed(&shared.backend));
++	CHECK(write_trylock(&shared));
++	write_unlock(&shared);
++	return 0;
++}
++
+ static int mixed(void)
+ {
+ 	int i;
+ 
+ 	for (i = 0; i < READERS; i++)
+ 		CHECK(!start_worker(i));
++	if (mode == BURST) {
++		complete_all(&begin_burst);
++		for (i = 0; i < READERS; ++i)
++			WAIT(i, ready);
++		CHECK(atomic_read(&local_records) == BURST_SIZE - SPARES);
++	}
++	if (mode != DOUBLE_FAIL)
++		return spill_only();
+ 	CHECK(atomic_read(&shared.untracked) == 2 && atomic_read(&live) == READERS);
+ 	/* This task holds no fallback read. Do not steal either count. */
+ 	CHECK(paired_mr_read_release(&shared) == -EPERM);
+@@ -151,6 +284,7 @@
+ 		CHECK(READ_ONCE(TASK(i)->prio) == (i < TRACKED ? 49 : 120));
+ 		CHECK(!!READ_ONCE(TASK(i)->mr_sources) == (i < TRACKED));
+ 	}
++	observe_pressure();
+ 	CHECK(!read_trylock(&shared));
+ 	CHECK(paired_mr_write_release(&shared) == -EPERM);
+ 	CHECK(paired_mr_read_release(&shared) == -EPERM);
+@@ -194,7 +328,10 @@
+ 		init_completion(&workers[i].drop);
+ 		init_completion(&workers[i].done);
+ 	}
++	reinit_completion(&begin_burst);
++	atomic_set(&local_records, 0);
+ 	ret = mixed();
++	complete_all(&begin_burst);
+ 	for (i = 0; i < READERS; i++)
+ 		complete_all(&workers[i].drop);
+ 	for (i = 0; i < WORKERS; i++) {
+@@ -377,7 +514,11 @@
+ 		ret = cancel_borrow();
+ 		if (ret)
+ 			break;
+-		ret = test_mixed();
++		for (mode = SINGLE_FAIL; mode <= BURST; mode++) {
++			ret = test_mixed();
++			if (ret)
++				break;
++		}
+ 		if (ret)
+ 			break;
+ 	}
+@@ -387,6 +528,7 @@
+ 	cache_test = proc_create_single("pair_cache_test", 0400, NULL, cache_show);
+ 	if (!cache_test)
+ 		return -ENOMEM;
++	pr_info("SPILL_EDGE rounds=%u tracked=22 reserve=8 spill=2 counted=0 cancel=ok redonate=ok deep_counted=2 guarded=22 burst_local=%d\n", rounds, atomic_read(&local_records));
+ 	pr_info("EDGE_PASS rounds=%u cpus=%u tracked=%d reserve=8 counted=2 depth=%d invalid=ok borrow_cancel=ok\n",
+ 			rounds, num_online_cpus(), TRACKED, DEPTH);
+ 	return ret;

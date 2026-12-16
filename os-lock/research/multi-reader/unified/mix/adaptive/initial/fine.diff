@@ -1,0 +1,11 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -495,7 +495,7 @@
+ void mr3_budget(unsigned int limit, bool extra, bool local);
+ void mr3_budget(unsigned int limit, bool extra, bool local)
+ {
+-	if (limit == 256 || limit == 128) {
++	if (limit >= 160 && limit <= 256 && !(limit & 31)) {
+ 		WRITE_ONCE(bench_budget, limit);
+ 		WRITE_ONCE(bench_extra, extra);
+ 		WRITE_ONCE(bench_local, local);

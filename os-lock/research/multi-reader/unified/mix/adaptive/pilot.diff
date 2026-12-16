@@ -1,0 +1,116 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -7,6 +7,7 @@
+ #include <linux/percpu.h>
+ #include <linux/rwlock_mr3.h>
+ #include <linux/sched/rt.h>
++#include <linux/sched/stat.h>
+ #include <linux/sched/task.h>
+ #include <linux/sched/debug.h>
+ #include "rtmutex_common.h"
+@@ -164,10 +165,43 @@
+ #endif
+ }
+ 
++/* Diagnostic guest only. Change modes after the previous workers exit. */
++enum { FIXED, LOCAL, SPREAD, BOTH, SHARED };
++enum { READ_SLOW, READ_SKIP, LIMIT_HIT, CLOSED, BUSY, FEW, EXTEND, BUDGET, WON, STATS };
++struct mr_counts {
++	u64 v[STATS];
++};
++static DEFINE_PER_CPU_ALIGNED(struct mr_counts, samples);
++static unsigned int test_mode;
++#define PROBE(x) this_cpu_inc(samples.v[x])
++
++void mr3_experiment(unsigned int mode, unsigned int unused, u64 *out);
++void mr3_experiment(unsigned int mode, unsigned int unused, u64 *out)
++{
++	int cpu, i;
++
++	WRITE_ONCE(test_mode, mode);
++	for_each_possible_cpu(cpu) {
++		struct mr_counts *c = per_cpu_ptr(&samples, cpu);
++
++		for (i = 0; i < STATS; i++) {
++			out[i] += c->v[i];
++			c->v[i] = 0;
++		}
++	}
++}
++EXPORT_SYMBOL_GPL(mr3_experiment);
++
+ static bool mr3_retry_read(struct rwlock_mr3 *l, struct mr3_guard *g)
+ {
+ 	unsigned int i;
+ 
++	PROBE(READ_SLOW);
++	if ((READ_ONCE(test_mode) == LOCAL || READ_ONCE(test_mode) == BOTH) &&
++	    !single_task_running()) {
++		PROBE(READ_SKIP);
++		return false;
++	}
+ 	if (!MR3_READ_RETRIES || num_online_cpus() < 2 ||
+ 	    atomic_read(&l->writers) >= 2)
+ 		return false;
+@@ -457,6 +491,52 @@
+ 	return 0;
+ }
+ 
++/*
++ * Only after exhausting the normal budget. Sticky CPU hints can alias
++ * and outlive readers. Use them only to limit speculation, never to
++ * decide whether the gate can be acquired. No second extension.
++ */
++static noinline bool mr3_handoff(struct rwlock_mr3 *l)
++{
++	unsigned long hints = atomic_long_read(&l->admission);
++	unsigned int left, spread;
++
++	unsigned int mode = READ_ONCE(test_mode);
++
++	if (mode < SPREAD)
++		return false;
++	PROBE(LIMIT_HIT);
++	if (hints & MR3_CLOSED || atomic_read(&l->writers)) {
++		PROBE(CLOSED);
++		return false;
++	}
++	if (mode != SHARED && !single_task_running()) {
++		PROBE(BUSY);
++		return false;
++	}
++	spread = hweight_long(hints);
++	if (spread < 2) {
++		PROBE(FEW);
++		return false;
++	}
++
++	/* One owner-sampling interval per additional CPU hint. */
++	left = 16 * min(spread - 1, 8U);
++	PROBE(EXTEND);
++	this_cpu_add(samples.v[BUDGET], left);
++	for (; mr3_retry(l, left); left--) {
++		if (atomic_read(&l->writers) || mr3_closed(l) ||
++		    (mode != SHARED && !(left & 15) && !single_task_running()))
++			break;
++		if (!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate)) {
++			PROBE(WON);
++			return true;
++		}
++		cpu_relax();
++	}
++	return false;
++}
++
+ static bool mr3_retry_write(struct rwlock_mr3 *l)
+ {
+ 	unsigned int i;
+@@ -470,7 +550,7 @@
+ 			return true;
+ 		cpu_relax();
+ 	}
+-	return false;
++	return !i && mr3_handoff(l);
+ }
+ 
+ /*

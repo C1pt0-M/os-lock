@@ -1,0 +1,75 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Build outside the tree. The optional MR patch is applied to a private copy.
+set -euo pipefail
+export LC_ALL=C
+repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
+[[ $# == 2 ]] || fail 'Usage: build-contest.sh core|mr|rc2|rc2-debug|rc2-short NEW_OUTPUT_DIR'
+out=$(realpath -m -- "$2")
+[[ $out != "$repo" && $out != "$repo/"* && "$repo$out" != *[[:space:]]* ]] ||
+    fail 'Use a new directory outside the source tree. Paths must not contain whitespace.'
+src=$repo
+profile=--contest
+version=-proj63-rc1
+opts=()
+case $1 in
+    core) ;;
+    mr) profile=--contest-mr; version+=-mr; opts=(-e RWLOCK_PI_MULTI) ;;
+    rc2|rc2-debug|rc2-short)
+        profile=--contest-rc2
+        version=-proj63-$1
+        opts=(-e RWLOCK_PI_MULTI -e RWLOCK_PI_PAIRED -e RWLOCK_PI_PAIRED_MR
+              -d RWLOCK_PI_PAIRED_MR_TEST)
+        if [[ $1 == rc2-debug ]]; then
+            opts+=(-e DEBUG_KERNEL -e PROVE_LOCKING -e DEBUG_RT_MUTEXES
+                   -e DEBUG_ATOMIC_SLEEP -e DEBUG_LIST -e DEBUG_PREEMPT)
+        fi ;;
+    *) fail 'Unknown profile.' ;;
+esac
+jobs=${JOBS:-8}
+[[ $jobs =~ ^[1-9][0-9]*$ ]] || fail 'JOBS must be a positive integer.'
+[[ $(uname -m) == x86_64 ]] || fail 'This build profile uses a native x86-64 toolchain.'
+[[ -x /bin/busybox ]] || fail 'Install busybox-static.'
+mkdir -- "$out"
+build=$out/build
+mkdir "$build"
+if [[ $1 != core ]]; then
+    src=$out/source
+    mkdir "$src"
+    tar -C "$repo" --exclude=.git -cf - . | tar -C "$src" -xf -
+    (
+        cd "$src"
+        lab=os-lock/research/multi-reader
+        deltas=(mr-v7.diff)
+        if [[ $profile == --contest-rc2 ]]; then
+            deltas+=(chain/b3-on-mr.diff unified/paired-mr.diff unified/mix/short.diff)
+            if [[ $1 != rc2-short ]]; then deltas+=(unified/mix/batch/batch.diff); fi
+        fi
+        for delta in "${deltas[@]}"; do
+            patch --batch --fuzz=0 -p1 <"$lab/$delta"
+            sha256sum "$lab/$delta" >>"$out/patches.sha256"
+        done
+    )
+fi
+cp "$repo/OS_LOCK_BASELINE.config" "$build/.config"
+"$src/scripts/config" --file "$build/.config" --set-str LOCALVERSION "$version" \
+    -d LOCALVERSION_AUTO -e MUTEX_PI -e RWSEM_PI -e RWLOCK_PI \
+    -d RWSEM_PI_SCHED_BOOST "${opts[@]}"
+make -C "$src" O="$build" LOCALVERSION= olddefconfig
+if [[ $profile == --contest-rc2 ]]; then
+    for ((i=0; i<${#opts[@]}; i+=2)); do
+        if [[ ${opts[i]} == -e ]]; then
+            grep -qx "CONFIG_${opts[i+1]}=y" "$build/.config" || fail "Missing ${opts[i+1]}"
+        else
+            ! grep -qx "CONFIG_${opts[i+1]}=y" "$build/.config" || fail "Unexpected ${opts[i+1]}"
+        fi
+    done
+fi
+make -C "$src" O="$build" LOCALVERSION= -j"$jobs" bzImage modules_prepare
+if [[ ! -s $build/Module.symvers ]]; then cp "$build/vmlinux.symvers" "$build/Module.symvers"; fi
+"$repo/os-lock/run-pi-demo.sh" "$profile" "$build" --prepare-only --out "$out/demo"
+cp "$build/arch/x86/boot/bzImage" "$build/.config" "$out/demo/"
+(cd "$out/demo" && sha256sum bzImage initramfs.cpio.gz .config > SHA256SUMS)
+printf 'Prepared %s. Run the full test with:\n%s/os-lock/run-pi-demo.sh %s --prebuilt %s/demo/bzImage %s/demo/initramfs.cpio.gz\n' \
+    "$1" "$repo" "$profile" "$out" "$out"

@@ -1,0 +1,53 @@
+#!/bin/busybox sh
+set -eu
+export PATH=/bin
+/bin/busybox --install -s /bin
+trap 'rc=$?; echo GUEST_EXIT=$rc; poweroff -f' EXIT
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+if [ "$STACKS" = 1 ]; then
+    mount -t tracefs tracefs /sys/kernel/tracing
+    cd /sys/kernel/tracing
+    echo 0 >tracing_on
+    echo 'comm ~ "pc-*"' >events/sched/sched_pi_setprio/filter
+    echo 1 >options/stacktrace
+    echo 1 >events/sched/sched_pi_setprio/enable
+    echo >trace
+    echo 1 >tracing_on
+fi
+insmod /join_test.ko rounds="$ROUNDS"
+if [ "$STACKS" = 1 ]; then
+    echo 0 >tracing_on
+    # Keep asynchronous printk output out of multi-line trace frames.
+    echo 1 >/proc/sys/kernel/printk
+    echo TRACE_BEGIN
+    cat trace
+    echo TRACE_END
+    echo 7 >/proc/sys/kernel/printk
+    if dmesg | grep -E 'WARNING:|BUG:|Oops:|Kernel panic|general protection fault'; then
+        exit 1
+    fi
+fi
+rmmod join_test
+insmod /edge.ko rounds="$ROUNDS"
+read parent ppid cached bytes </proc/pair_cache_test
+test "$cached" = 0
+/bin/busybox sh -c '
+    set -eu
+    read mypid myparent cached bytes </proc/pair_cache_test
+    test "$myparent" = "$1" && test "$mypid" != "$1" || exit 1
+    test "$cached" = 0
+    test "$bytes" = "$2"
+    read again myparent cached bytes </proc/pair_cache_test
+    test "$mypid" = "$again"
+    test "$cached" = 1
+' child "$parent" "$bytes"
+read again ppid cached bytes </proc/pair_cache_test
+test "$again" = "$parent"
+test "$cached" = 1
+echo "FORK_PASS parent=0,1 child=0,1 alloc=$bytes"
+rmmod edge
+insmod /pair_matrix.ko rounds="$ROUNDS"
+rmmod pair_matrix
+insmod /cost.ko
+rmmod cost

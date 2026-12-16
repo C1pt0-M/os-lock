@@ -1,0 +1,60 @@
+Subject: [PATCH] locking: Split MR reader and writer retry budgets
+
+Reduce repeated polling by multiple readers on a busy PI gate.
+Extend the writer budget only when admission appears open
+and no writer has announced.
+---
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -14,7 +14,10 @@
+ 
+ #define MR3_BITS 3
+ #define MR3_BATCH 8
+-#define MR3_RETRIES 256
++/* Readers often wait together. Keep their speculative work short. */
++#define MR3_READ_RETRIES 16
++#define MR3_WRITE_RETRIES 256
++#define MR3_HANDOFF_RETRIES 384
+ 
+ struct mr3_bucket {
+ 	raw_spinlock_t guard;
+@@ -166,10 +169,10 @@
+ {
+ 	unsigned int i;
+ 
+-	if (!MR3_RETRIES || num_online_cpus() < 2 ||
++	if (!MR3_READ_RETRIES || num_online_cpus() < 2 ||
+ 	    atomic_read(&l->writers) >= 2)
+ 		return false;
+-	for (i = MR3_RETRIES; mr3_retry(l, i); i--) {
++	for (i = MR3_READ_RETRIES; mr3_retry(l, i); i--) {
+ 		if (!atomic_read(&l->writers) && !mr3_closed(l) &&
+ 		    mr3_admit(l, g, false))
+ 			return true;
+@@ -457,12 +460,23 @@
+ 
+ static bool mr3_retry_write(struct rwlock_mr3 *l)
+ {
+-	unsigned int i;
++	unsigned int i, budget;
+ 
+-	if (!MR3_RETRIES || num_online_cpus() < 2 ||
++	if (!MR3_WRITE_RETRIES || num_online_cpus() < 2 ||
+ 	    atomic_read(&l->writers) >= 2)
+ 		return false;
+-	for (i = MR3_RETRIES; mr3_retry(l, i); i--) {
++	/*
++	 * While admission is open, give a reader passing the gate a
++	 * little longer before announcing a writer. This is a hint only.
++	 * Keep the original bound under writer contention and stop the
++	 * extension if a writer announces or closes admission.
++	 */
++	budget = !atomic_read(&l->writers) && !mr3_closed(l) ?
++		 MR3_HANDOFF_RETRIES : MR3_WRITE_RETRIES;
++	for (i = budget; mr3_retry(l, i); i--) {
++		if (i > MR3_WRITE_RETRIES &&
++		    (atomic_read(&l->writers) || mr3_closed(l)))
++			i = MR3_WRITE_RETRIES;
+ 		if (!atomic_read(&l->writers) && !rt_mutex_is_locked(&l->gate) &&
+ 		    rt_mutex_trylock(&l->gate))
+ 			return true;

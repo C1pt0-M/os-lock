@@ -1,0 +1,580 @@
+Keep one allocation-free MR reader per task on the tested x86-64 layout.
+Apply to the compact paired MR kernel in place of spill/task-guard.diff.
+---
+--- /dev/null
++++ b/include/linux/rwlock_mr_types.h
+@@ -0,0 +1,29 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_RWLOCK_MR_TYPES_H
++#define _LINUX_RWLOCK_MR_TYPES_H
++
++#include <linux/types.h>
++
++/* One link per live read slot, sorted by priority under task->pi_lock. */
++struct rw_mr_source {
++	struct rw_mr_source *next;
++	int prio;
++	/* Immutable registry CPU while linked. Uses existing padding. */
++	unsigned int bucket_cpu:31;
++	unsigned int embedded:1;
++};
++
++struct rwlock_mr3;
++struct wait_queue_head;
++struct mr3_link {
++	struct list_head list;
++	struct rwlock_mr3 *lock;
++};
++
++/* Common part of ordinary guards and the task's emergency record. */
++struct mr3_node {
++	struct mr3_link link;
++	struct rw_mr_source source;
++};
++
++#endif
+--- a/arch/x86/include/asm/processor.h
++++ b/arch/x86/include/asm/processor.h
+@@ -477,6 +477,10 @@
+ 
+ struct perf_event;
+ 
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++#include <linux/rwlock_mr_types.h>
++#endif
++
+ struct thread_struct {
+ 	/* Cached TLS descriptors: */
+ 	struct desc_struct	tls_array[GDT_ENTRY_TLS_ENTRIES];
+@@ -531,6 +535,11 @@
+ 
+ 	unsigned int		iopl_warn:1;
+ 
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++	/* Use only the alignment gap before fpu. See mr3_setup(). */
++	struct mr3_node		paired_spill;
++#endif
++
+ 	/* Floating point and extended processor state */
+ 	struct fpu		fpu;
+ 	/*
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -641,13 +641,7 @@
+ };
+ 
+ #ifdef CONFIG_RWLOCK_PI_MULTI
+-/* One link per live read slot, sorted by priority under task->pi_lock. */
+-struct rw_mr_source {
+-	struct rw_mr_source *next;
+-	int prio;
+-	/* Immutable registry CPU while linked. Uses existing padding. */
+-	unsigned int bucket_cpu;
+-};
++#include <linux/rwlock_mr_types.h>
+ #endif
+ 
+ struct task_struct {
+@@ -1033,12 +1027,17 @@
+ 	struct irq_work			*mr_notify;
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+ 	struct paired_reader		*paired_readers;
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++	/* Protected by the registry bucket, including cancellation. */
++	struct wait_queue_head		*paired_drain;
++#else
+ 	unsigned int			paired_counted;
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
+ 	bool				paired_fail_alloc;
+ #endif
+ #endif
+ #endif
++#endif
+ 	/* Updated under owner's pi_lock and rq lock */
+ 	struct task_struct		*pi_top_task;
+ 	/* Deadlock detection and priority inheritance handling: */
+@@ -1359,6 +1358,9 @@
+ 	unsigned long			task_state_change;
+ #endif
+ 	int				pagefault_disabled;
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++	unsigned int			paired_counted;
++#endif
+ #ifdef CONFIG_MMU
+ 	struct task_struct		*oom_reaper_list;
+ 	struct timer_list		oom_reaper_timer;
+@@ -1369,6 +1371,9 @@
+ #ifdef CONFIG_THREAD_INFO_IN_TASK
+ 	/* A live task holds one reference: */
+ 	refcount_t			stack_refcount;
++#if defined(CONFIG_RWLOCK_PI_PAIRED_SPILL) && defined(CONFIG_RWLOCK_PI_PAIRED_MR_TEST)
++	bool				paired_fail_alloc;
++#endif
+ #endif
+ #ifdef CONFIG_LIVEPATCH
+ 	int patch_state;
+--- a/include/linux/rwlock_mr3.h
++++ b/include/linux/rwlock_mr3.h
+@@ -7,6 +7,17 @@
+ #ifdef CONFIG_RWLOCK_PI_MULTI
+ struct mr3_bucket;
+ 
++struct mr3_guard {
++	struct mr3_node node;
++	struct task_struct *owner;
++	wait_queue_head_t *drain;
++};
++
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++int mr3_spill_read(struct rwlock_mr3 *l, bool interruptible);
++int mr3_spill_unlock(struct rwlock_mr3 *l);
++#endif
++
+ struct rwlock_mr3 {
+ 	struct rt_mutex gate;
+ 	unsigned int pending;
+@@ -25,19 +36,6 @@
+ 	return atomic_long_read(&l->admission) & MR3_CLOSED;
+ }
+ 
+-struct mr3_link {
+-	struct list_head list;
+-	struct rwlock_mr3 *lock;
+-};
+-
+-/* One stable, caller-owned guard per acquisition, through same-task unlock. */
+-struct mr3_guard {
+-	struct mr3_link link;
+-	struct task_struct *owner;
+-	struct rw_mr_source source;
+-	wait_queue_head_t *drain;	/* bucket-locked, NULL until enrolled */
+-};
+-
+ void mr3_init(struct rwlock_mr3 *l);
+ void mr3_read_lock(struct rwlock_mr3 *l, struct mr3_guard *g);
+ int mr3_read_trylock(struct rwlock_mr3 *l, struct mr3_guard *g);
+--- a/include/linux/rwlock_pi.h
++++ b/include/linux/rwlock_pi.h
+@@ -83,6 +83,10 @@
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR
+ void paired_mr_free_cache(struct task_struct *task);
+ int paired_mr_read_interruptible(struct rwlock_pi_pair *pair);
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++int paired_mr_read_guarded(struct rwlock_pi_pair *pair, struct mr3_guard *guard);
++int paired_mr_release_guarded(struct rwlock_pi_pair *pair, struct mr3_guard *guard);
++#endif
+ int paired_mr_read_release(struct rwlock_pi_pair *pair);
+ int paired_mr_write_release(struct rwlock_pi_pair *pair);
+ int paired_mr_write_interruptible(struct rwlock_pi_pair *pair);
+--- a/kernel/Kconfig.locks
++++ b/kernel/Kconfig.locks
+@@ -311,6 +311,19 @@
+ 	  individual donation. Try-read can fail without a record.
+ 	  Changes task_struct and the paired layout. Rebuild all modules.
+ 
++config RWLOCK_PI_PAIRED_SPILL
++	bool "Keep one task-local guard when the shared MR pool is exhausted"
++	depends on RWLOCK_PI_PAIRED_MR && THREAD_INFO_IN_TASK
++	depends on !GCC_PLUGIN_RANDSTRUCT
++	default n
++	help
++	  Use existing alignment gaps on x86-64. Incompatible layouts
++	  will fail the build. Reserve a guard per task. When neither a cache entry, a heap
++	  allocation nor a shared emergency record is available, one
++	  additional read per task can still take part in reader PI.
++	  For deeper exhaustion use the caller-owned guard API. This
++	  changes task_struct and requires rebuilding all modules.
++
+ config RWLOCK_PI_PAIRED_MR_TEST
+ 	bool "Enable fault injection for paired MR reader allocations"
+ 	depends on RWLOCK_PI_PAIRED_MR
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -893,6 +893,11 @@
+ 	/* Never share the parent's list, even on fork error paths. */
+ 	tsk->paired_readers = NULL;
+ 	tsk->paired_counted = 0;
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++	/* The child must never inherit a live registry link. */
++	tsk->paired_drain = NULL;
++	memset(&tsk->thread.paired_spill, 0, sizeof(tsk->thread.paired_spill));
++#endif
+ #ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
+ 	tsk->paired_fail_alloc = false;
+ #endif
+--- a/kernel/locking/rwlock_paired_mr.h
++++ b/kernel/locking/rwlock_paired_mr.h
+@@ -33,6 +33,9 @@
+ 	/* An active guard is not an idle allocation. A reserve slot is
+ 	 * never heap memory. Neither may be passed to kfree here.
+ 	 */
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++	WARN_ON_ONCE(task->thread.paired_spill.link.lock || task->paired_drain);
++#endif
+ 	if (WARN_ON_ONCE(task->paired_counted ||
+ 			 (r && (pair_borrowed(r) || r->guard.owner || r->next))))
+ 		return;
+@@ -116,6 +119,39 @@
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++/*
++ * Beyond the shared reserve one simultaneous read per task stays
++ * visible to MR. A deeper acquisition can bring its own zeroed guard.
++ * Neither kind of guard belongs to the heap list or to the shared pool.
++ */
++int paired_mr_read_guarded(struct rwlock_pi_pair *p, struct mr3_guard *g)
++{
++	if (!p || !g || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	if (g->owner)
++		return -EBUSY;
++	return mr3_read_lock_interruptible(&p->backend, g);
++}
++EXPORT_SYMBOL_GPL(paired_mr_read_guarded);
++
++int paired_mr_release_guarded(struct rwlock_pi_pair *p, struct mr3_guard *g)
++{
++	if (!p || !g || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	if (g->owner != current || g->node.link.lock != &p->backend ||
++	    g->node.source.bucket_cpu >= nr_cpu_ids)
++		return -EPERM;
++	mr3_read_unlock(&p->backend, g);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(paired_mr_release_guarded);
++#endif
++
+ enum pair_mode { PAIR_BLOCK, PAIR_SIGNAL, PAIR_TRY };
+ 
+ /* Use errno convention internally, including for the try path. */
+@@ -130,6 +166,10 @@
+ 		if (mode == PAIR_TRY)
+ 			return -EBUSY;
+ 		r = pair_borrow();
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++		if (!r && !current->thread.paired_spill.link.lock)
++			return mr3_spill_read(&p->backend, mode == PAIR_SIGNAL);
++#endif
+ 		if (!r)
+ 			return pair_counted_read(p, mode == PAIR_SIGNAL);
+ 	}
+@@ -192,9 +232,9 @@
+ 		return -EWOULDBLOCK;
+ 	r = *link;
+ 	while (r && r->guard.owner) {
+-		if (r->guard.link.lock == &p->backend) {
++		if (r->guard.node.link.lock == &p->backend) {
+ 			if (unlikely(r->guard.owner != current ||
+-				     r->guard.source.bucket_cpu >= nr_cpu_ids))
++				     r->guard.node.source.bucket_cpu >= nr_cpu_ids))
+ 				return -EPERM;
+ 			*link = r->next;
+ 			mr3_read_unlock(&p->backend, &r->guard);
+@@ -205,6 +245,11 @@
+ 		r = *link;
+ 	}
+ 
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++	if (current->thread.paired_spill.link.lock == &p->backend)
++		return mr3_spill_unlock(&p->backend);
++#endif
++
+ 	/*
+ 	 * A task with no fallback reads must never consume somebody
+ 	 * else's count. The last-resort counter is not an owner list.
+@@ -242,7 +287,7 @@
+ 	 * The slow path validates it before making any list changes.
+ 	 */
+ 	if (likely(r && r->guard.owner == current && !r->next &&
+-		   r->guard.link.lock == &p->backend && !pair_borrowed(r))) {
++		   r->guard.node.link.lock == &p->backend && !pair_borrowed(r))) {
+ 		mr3_read_unlock(&p->backend, &r->guard);
+ 		return;
+ 	}
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -33,6 +33,19 @@
+ {
+ 	int cpu, i;
+ 
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++	/* Never shift the FPU image or consume a new word in task_struct. */
++	BUILD_BUG_ON(sizeof(struct mr3_node) != 40);
++	BUILD_BUG_ON(sizeof(struct task_struct) != 7040);
++	BUILD_BUG_ON(offsetof(struct task_struct, thread) != 2688);
++	BUILD_BUG_ON(offsetof(struct thread_struct, paired_spill) != 152);
++	BUILD_BUG_ON(offsetof(struct thread_struct, fpu) != 192);
++	BUILD_BUG_ON(offsetof(struct task_struct, paired_counted) % 8 != 4);
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
++	BUILD_BUG_ON(offsetof(struct task_struct, paired_fail_alloc) % 8 != 4);
++#endif
++#endif
++	BUILD_BUG_ON(CONFIG_NR_CPUS > INT_MAX);
+ 	for_each_possible_cpu(cpu) {
+ 		struct mr3_table *t = per_cpu_ptr(&mr3_tables, cpu);
+ 
+@@ -98,7 +111,8 @@
+ }
+ 
+ static __always_inline bool mr3_admit(struct rwlock_mr3 *l,
+-				      struct mr3_guard *g, bool gate)
++				      struct mr3_node *node, bool gate,
++				      bool embedded)
+ {
+ 	struct mr3_bucket *b;
+ 	bool ok;
+@@ -123,11 +137,23 @@
+ 	ok = (gate || !atomic_read(&l->writers)) && mr3_publish(l, b->bit);
+ 	BUG_ON(gate && !ok);
+ 	if (ok) {
+-		g->owner = current;
+-		g->link.lock = l;
+-		g->source.bucket_cpu = b->cpu;
+-		g->drain = NULL;
+-		list_add(&g->link.list, &b->readers);
++		struct mr3_guard *g;
++
++		node->link.lock = l;
++		/* Ordinary admission passes a constant, avoiding a task lookup. */
++		node->source.bucket_cpu = b->cpu;
++		node->source.embedded = embedded;
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++		if (unlikely(embedded)) {
++			current->paired_drain = NULL;
++		} else
++#endif
++		{
++			g = container_of(node, struct mr3_guard, node);
++			g->owner = current;
++			g->drain = NULL;
++		}
++		list_add(&node->link.list, &b->readers);
+ 	}
+ 	raw_spin_unlock(&b->guard);
+ 	return ok;
+@@ -162,7 +188,8 @@
+ #endif
+ }
+ 
+-static bool mr3_retry_read(struct rwlock_mr3 *l, struct mr3_guard *g)
++static bool mr3_retry_read(struct rwlock_mr3 *l, struct mr3_node *node,
++			   bool embedded)
+ {
+ 	unsigned int i;
+ 
+@@ -171,7 +198,7 @@
+ 		return false;
+ 	for (i = MR3_RETRIES; mr3_retry(l, i); i--) {
+ 		if (!atomic_read(&l->writers) && !mr3_closed(l) &&
+-		    mr3_admit(l, g, false))
++		    mr3_admit(l, node, false, embedded))
+ 			return true;
+ 		cpu_relax();
+ 	}
+@@ -179,12 +206,16 @@
+ }
+ 
+ /* Share the infrequent gate path without duplicating it in each caller. */
+-static noinline int mr3_read_slow(struct rwlock_mr3 *l, struct mr3_guard *g,
++static noinline int mr3_read_slow(struct rwlock_mr3 *l, struct mr3_node *node,
+ 				 bool interruptible)
+ {
++	bool embedded = false;
+ 	int ret;
+ 
+-	if (!interruptible && mr3_retry_read(l, g))
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++	embedded = node == &current->thread.paired_spill;
++#endif
++	if (!interruptible && mr3_retry_read(l, node, embedded))
+ 		return 0;
+ 	if (interruptible) {
+ 		ret = rt_mutex_lock_interruptible(&l->gate);
+@@ -193,7 +224,7 @@
+ 	} else {
+ 		rt_mutex_lock(&l->gate);
+ 	}
+-	mr3_admit(l, g, true);
++	mr3_admit(l, node, true, embedded);
+ 	rt_mutex_unlock(&l->gate);
+ 	return 0;
+ }
+@@ -201,24 +232,24 @@
+ void mr3_read_lock(struct rwlock_mr3 *l, struct mr3_guard *g)
+ {
+ 	mr_context();
+-	if (unlikely(!mr3_admit(l, g, false)))
+-		mr3_read_slow(l, g, false);
++	if (unlikely(!mr3_admit(l, &g->node, false, false)))
++		mr3_read_slow(l, &g->node, false);
+ }
+ EXPORT_SYMBOL_GPL(mr3_read_lock);
+ 
+ int mr3_read_lock_interruptible(struct rwlock_mr3 *l, struct mr3_guard *g)
+ {
+ 	mr_context();
+-	if (likely(mr3_admit(l, g, false)))
++	if (likely(mr3_admit(l, &g->node, false, false)))
+ 		return 0;
+-	return mr3_read_slow(l, g, true);
++	return mr3_read_slow(l, &g->node, true);
+ }
+ EXPORT_SYMBOL_GPL(mr3_read_lock_interruptible);
+ 
+ int mr3_read_trylock(struct rwlock_mr3 *l, struct mr3_guard *g)
+ {
+ 	mr_context();
+-	return mr3_admit(l, g, false);
++	return mr3_admit(l, &g->node, false, false);
+ }
+ EXPORT_SYMBOL_GPL(mr3_read_trylock);
+ 
+@@ -228,11 +259,11 @@
+  * The writer synchronizes with the last wake under q->lock. Do not touch
+  * the queue or the lock object after releasing q->lock.
+  */
+-static void mr3_unenroll(struct rwlock_mr3 *l, struct mr3_guard *g)
++static void mr3_unenroll(struct rwlock_mr3 *l, wait_queue_head_t **drain)
+ {
+-	wait_queue_head_t *q = g->drain;
++	wait_queue_head_t *q = *drain;
+ 
+-	g->drain = NULL;
++	*drain = NULL;
+ 	spin_lock(&q->lock);
+ 	BUG_ON(!l->pending);
+ 	WRITE_ONCE(l->pending, l->pending - 1);
+@@ -241,27 +272,58 @@
+ 	spin_unlock(&q->lock);
+ }
+ 
+-void mr3_read_unlock(struct rwlock_mr3 *l, struct mr3_guard *g)
++static __always_inline void mr3_remove(struct rwlock_mr3 *l,
++				       struct mr3_node *node,
++				       wait_queue_head_t **drain)
+ {
+-	struct mr3_bucket *b;
++	struct mr3_bucket *b = mr3_bucket_at(l, node->source.bucket_cpu);
+ 
+-	if (WARN_ON_ONCE(mr_bad_context() || g->owner != current ||
+-			 g->link.lock != l || g->source.bucket_cpu >= nr_cpu_ids))
+-		return;
+-	b = mr3_bucket_at(l, g->source.bucket_cpu);
+ 	raw_spin_lock(&b->guard);
+-	list_del(&g->link.list);
+-	if (unlikely(g->drain)) {
++	list_del(&node->link.list);
++	if (unlikely(*drain)) {
+ 		local_irq_disable();
+-		mr_set(current, &g->source, MAX_PRIO);
+-		mr3_unenroll(l, g);
++		mr_set(current, &node->source, MAX_PRIO);
++		mr3_unenroll(l, drain);
+ 		local_irq_enable();
+ 	}
+-	g->owner = NULL;
+ 	raw_spin_unlock(&b->guard);
+ }
++
++void mr3_read_unlock(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	if (WARN_ON_ONCE(mr_bad_context() || g->owner != current ||
++			 g->node.link.lock != l || g->node.source.embedded ||
++			 g->node.source.bucket_cpu >= nr_cpu_ids))
++		return;
++	mr3_remove(l, &g->node, &g->drain);
++	g->owner = NULL;
++}
+ EXPORT_SYMBOL_GPL(mr3_read_unlock);
+ 
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++int mr3_spill_read(struct rwlock_mr3 *l, bool interruptible)
++{
++	struct mr3_node *node = &current->thread.paired_spill;
++
++	mr_context();
++	if (likely(mr3_admit(l, node, false, true)))
++		return 0;
++	return mr3_read_slow(l, node, interruptible);
++}
++
++int mr3_spill_unlock(struct rwlock_mr3 *l)
++{
++	struct mr3_node *node = &current->thread.paired_spill;
++
++	if (node->link.lock != l || !node->source.embedded ||
++	    node->source.bucket_cpu >= nr_cpu_ids)
++		return -EPERM;
++	mr3_remove(l, node, &current->paired_drain);
++	node->link.lock = NULL;
++	return 0;
++}
++#endif
++
+ enum mr3_op { MR3_UPDATE, MR3_CANCEL, MR3_PROBE };
+ 
+ /*
+@@ -293,7 +355,9 @@
+ 
+ 		while (pos != &b->readers && left) {
+ 			struct mr3_link *link = list_entry(pos, struct mr3_link, list);
+-			struct mr3_guard *g;
++			struct mr3_node *node;
++			struct task_struct *owner;
++			wait_queue_head_t **drain;
+ 
+ 			pos = pos->next;
+ 			if (!link->lock)
+@@ -305,22 +369,36 @@
+ 			if (op == MR3_PROBE)
+ 				break;
+ 
+-			g = container_of(link, struct mr3_guard, link);
+-			if (!g->drain) {
+-				/* No PI source is live until the first update. */
++			node = container_of(link, struct mr3_node, link);
++#ifdef CONFIG_RWLOCK_PI_PAIRED_SPILL
++			/* Admission fixes the node type until bucket unlink. */
++			if (unlikely(node->source.embedded)) {
++				owner = container_of(node, struct task_struct,
++						     thread.paired_spill);
++				drain = &owner->paired_drain;
++			} else
++#endif
++			{
++				struct mr3_guard *g;
++
++				g = container_of(node, struct mr3_guard, node);
++				owner = g->owner;
++				drain = &g->drain;
++			}
++			if (!*drain) {
+ 				if (op == MR3_CANCEL)
+ 					continue;
+-				g->source.prio = MAX_PRIO;
+-				g->source.next = NULL;
++				node->source.prio = MAX_PRIO;
++				node->source.next = NULL;
+ 				spin_lock(&q->lock);
+ 				WRITE_ONCE(l->pending, l->pending + 1);
+ 				spin_unlock(&q->lock);
+-				g->drain = q;
++				*drain = q;
+ 			}
+-			if (mr_set(g->owner, &g->source, prio))
+-				targets[n++] = get_task_struct(g->owner);
++			if (mr_set(owner, &node->source, prio))
++				targets[n++] = get_task_struct(owner);
+ 			if (op == MR3_CANCEL)
+-				mr3_unenroll(l, g);
++				mr3_unenroll(l, drain);
+ 		}
+ 		done = pos == &b->readers || (op == MR3_PROBE && found);
+ 		list_del(&cursor.list);

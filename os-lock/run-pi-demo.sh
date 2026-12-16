@@ -4,11 +4,23 @@ export LC_ALL=C
 
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 usage() {
-    printf 'Usage: %s <build_dir> [--prepare-only] [--out <dir>]\n       %s --prebuilt <bzImage> <initramfs.cpio.gz>\n' "$0" "$0"
+    printf 'PI_ACCEL=auto|kvm|tcg. Set PI_QUICK=1 for the quick contest checks.\n'
+    printf 'Usage: %s [--contest|--contest-mr|--contest-rc2] <build_dir> [--prepare-only] [--out <dir>]\n       %s [--contest|--contest-mr|--contest-rc2] --prebuilt <bzImage> <initramfs.cpio.gz>\n' "$0" "$0"
 }
 check_path() { [[ $1 != *[[:space:]]* ]] || fail "Whitespace in path: $1"; }
 
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+contest=false
+mr=0
+rc2=false
+case ${1:-} in
+    --contest) contest=true; shift ;;
+    --contest-rc2) contest=true; rc2=true; mr=1; shift ;;
+    --contest-mr) contest=true; mr=1; shift ;;
+esac
+quick=${PI_QUICK:-0}
+[[ $quick == 0 || $quick == 1 ]] || fail 'PI_QUICK must be 0 or 1.'
+if [[ $quick == 1 ]] && ! $contest; then fail 'PI_QUICK requires a contest profile.'; fi
 prepare=false
 vcpus=4
 out=
@@ -44,6 +56,17 @@ case ${1:-} in
         if ! grep -qx 'CONFIG_SMP=y' "$build/.config"; then
             vcpus=1
         fi
+        if $contest; then
+            [[ $vcpus == 4 ]] || fail 'Contest profile requires SMP.'
+            actual=0
+            if grep -qx CONFIG_RWLOCK_PI_MULTI=y "$build/.config"; then actual=1; fi
+            if grep -qx CONFIG_RWLOCK_PI_PAIRED_MR=y "$build/.config"; then
+                $rc2 || fail 'Use --contest-rc2 for paired MR.'
+            elif $rc2; then
+                fail 'RC2 requires CONFIG_RWLOCK_PI_PAIRED_MR.'
+            fi
+            [[ $mr == "$actual" ]] || fail 'Contest profile does not match CONFIG_RWLOCK_PI_MULTI.'
+        fi
         [[ -x $build/usr/gen_init_cpio ]] || fail 'Missing usr/gen_init_cpio; build bzImage first.'
         [[ -x /bin/busybox ]] || fail 'Install busybox-static.'
         headers=$(readelf -l /bin/busybox)
@@ -59,7 +82,20 @@ if [[ -v initrd ]]; then
 fi
 if ! $prepare; then
     command -v qemu-system-x86_64 >/dev/null || fail 'Missing qemu-system-x86_64.'
-    [[ -r /dev/kvm && -w /dev/kvm ]] || fail 'Current user needs read/write access to /dev/kvm.'
+    if $contest; then
+        command -v python3 >/dev/null || fail 'Contest validation requires Python 3.'
+    fi
+    accel=${PI_ACCEL:-auto}
+    if [[ $accel == auto ]]; then
+        accel=tcg
+        if [[ -r /dev/kvm && -w /dev/kvm ]]; then accel=kvm; fi
+    fi
+    case $accel in
+        kvm) machine=(-accel kvm -cpu host) ;;
+        tcg) machine=(-accel tcg,thread=multi -cpu max) ;;
+        *) fail 'PI_ACCEL must be auto, kvm or tcg.' ;;
+    esac
+    printf 'Accelerator: %s\n' "$accel"
 fi
 if [[ -z $out ]]; then
     tmp=$(realpath -e -- "${TMPDIR:-/tmp}")
@@ -80,6 +116,11 @@ if [[ -v build ]]; then
     fi
     mkdir -- "$out/modules"
     cp -- "$repo"/os-lock/{Makefile,mutex_pi_test.c,rwsem_pi_test.c,rwlock_pi_test.c} "$out/modules/"
+    if $contest; then
+        cp "$repo/os-lock/pi_matrix.c" "$out/modules/"
+        echo 'obj-m += pi_matrix.o' >>"$out/modules/Makefile"
+    fi
+    if $rc2; then "$repo/os-lock/rc2/modules.sh" "$out/modules"; fi
     if ! make -C "$build" M="$out/modules" LOCALVERSION= KCFLAGS=-Werror modules >"$out/build.log" 2>&1; then
         tail -n 30 "$out/build.log" >&2; fail 'Module build failed.'
     fi
@@ -105,6 +146,24 @@ run() {
     rmmod "$module"
     echo "DEMO_PASS,$name"
 }
+INIT
+    if $contest; then
+        cat >>"$out/init" <<'INIT'
+run matrix pi_matrix rounds=3
+INIT
+        if $rc2; then
+            cat "$repo/os-lock/rc2/guest" >>"$out/init"
+        fi
+        cat >>"$out/init" <<'INIT'
+if [ "${PI_QUICK:-0}" = 1 ]; then
+    echo PI_QUICK_DONE
+    exit 0
+fi
+run rwlock-reliability rwlock_pi_test suite=7 kind=1 reliability_secs=2
+run rwsem-mixed rwsem_pi_test suite=2 pi_mode=1
+INIT
+    fi
+    cat >>"$out/init" <<'INIT'
 run mutex mutex_pi_test
 run rwsem rwsem_pi_test suite=0
 for pi in 0 1; do
@@ -132,6 +191,10 @@ if [ -r /proc/lock_pi_stats ]; then
 fi
 echo PI_DEMO_DONE
 INIT
+    if $rc2; then
+        sed -i '/^echo PI_DEMO_DONE/i run rc2-state state
+/^    echo PI_QUICK_DONE/i\    run rc2-state state' "$out/init"
+    fi
     if ((vcpus == 1)); then
         echo 'echo PI_DEMO_UP' >>"$out/init"
     fi
@@ -145,7 +208,10 @@ nod /dev/null 0666 0 0 c 1 3
 file /bin/busybox /bin/busybox 0755 0 0
 file /init $out/init 0755 0 0
 EOF
-    for module in mutex_pi_test rwsem_pi_test rwlock_pi_test; do
+    modules=(mutex_pi_test rwsem_pi_test rwlock_pi_test)
+    if $contest; then modules+=(pi_matrix); fi
+    if $rc2; then modules+=(pair_matrix paired queue state); fi
+    for module in "${modules[@]}"; do
         printf 'file /%s.ko %s/modules/%s.ko 0644 0 0\n' "$module" "$out" "$module" >>"$out/initramfs.list"
     done
     if $boost; then
@@ -160,9 +226,9 @@ sha256sum -- "$kernel" "$initrd" >"$out/artifacts.sha256"
 if $prepare; then exit 0; fi
 
 log="$out/serial.log"
-if ! timeout -k 10s 300s qemu-system-x86_64 -accel kvm -cpu host -smp "$vcpus" -m 2G \
+if ! timeout -k 10s 480s qemu-system-x86_64 "${machine[@]}" -smp "$vcpus" -m 2G \
     -kernel "$kernel" -initrd "$initrd" -nographic -no-reboot -nic none \
-    -append 'console=ttyS0 rdinit=/init nokaslr slab_nomerge loglevel=7 phase=pilot' \
+    -append "console=ttyS0 rdinit=/init nokaslr slab_nomerge loglevel=7 phase=pilot PI_QUICK=$quick" \
     </dev/null 2>&1 | tr -d '\r' | tee "$log"; then
     fail "QEMU failed or timed out: $log"
 fi
@@ -172,6 +238,13 @@ fi
 # Archived init prints a second copy of dmesg; never count that as a test run.
 sed '/^DMESG_ARCHIVE_BEGIN$/,$d' "$log" >"$out/check.log"
 check="$out/check.log"
+if $rc2; then
+    python3 "$repo/os-lock/rc2/check.py" "$check" "$quick"
+    sed '/^RC2_BEGIN$/,/^RC2_END$/d' "$check" >"$out/base.log"
+    check="$out/base.log"
+elif $contest && grep -q '^RC2_BEGIN$' "$check"; then
+    fail 'Use --contest-rc2 for this image.'
+fi
 need() { grep -Eq -- "$1" "$check" || fail "Missing marker ($1): $log"; }
 need '^GUEST_EXIT=0$'
 if ((vcpus == 1)) || { [[ ! -v build ]] && grep -qx PI_DEMO_UP "$check"; }; then
@@ -179,8 +252,21 @@ if ((vcpus == 1)) || { [[ ! -v build ]] && grep -qx PI_DEMO_UP "$check"; }; then
 else
     need '^CPUS=0-3(\[|$)'
 fi
-need '^CLOCK=kvm-clock(\[|$)'
+if [[ $accel == kvm ]]; then
+    need '^CLOCK=kvm-clock(\[|$)'
+else
+    need '^CLOCK=[a-zA-Z0-9_-]+'
+fi
 grep -q 'reboot: Power down' "$log" || fail "No clean shutdown: $log"
+if $contest; then
+    if [[ $quick == 1 ]]; then
+        $rc2 || python3 "$repo/os-lock/check-contest.py" "$check" "$mr" --quick
+        printf 'PI QUICK PASS (matrix and selected profile checks)\nSerial log: %s\n' "$log"
+        exit 0
+    fi
+    need '^PI_DEMO_DONE$'
+    $rc2 || python3 "$repo/os-lock/check-contest.py" "$check" "$mr"
+fi
 if grep -qx PI_DEMO_DONE "$check"; then
     for name in mutex rwsem rwsem-inversion-{0,1} rwlock-inversion-{0,1} rwlock three-lock-chain three-lock-chain-cancel three-lock-multi-cancel; do
         need "^DEMO_PASS,$name\$"

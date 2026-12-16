@@ -1,0 +1,17 @@
+Subject: [PATCH] locking: Stop speculative MR writer retries for a local peer
+
+Keep the first group of attempts. Sample local runnable pressure
+before subsequent groups, without changing admission or ownership.
+---
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -496,6 +496,9 @@
+ 	    atomic_read(&l->writers) >= 2)
+ 		return false;
+ 	for (i = MR3_WRITE_RETRIES; mr3_retry(l, i); i--) {
++		/* Give a local peer a chance after one sampling interval. */
++		if (i != MR3_WRITE_RETRIES && !(i & 15) && !single_task_running())
++			return false;
+ 		if (!atomic_read(&l->writers) && !rt_mutex_is_locked(&l->gate) &&
+ 		    rt_mutex_trylock(&l->gate))
+ 			return true;

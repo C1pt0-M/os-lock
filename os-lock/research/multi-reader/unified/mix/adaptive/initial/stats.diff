@@ -1,0 +1,114 @@
+--- a/mix.c
++++ b/mix.c
+@@ -29,9 +29,9 @@
+ static bool timed;
+ 
+ #ifdef TRACE_TAIL
+-extern void mr3_tail(unsigned int policy, u64 *out);
+-
+-enum { START, MORE, STOP, QUEUE, GRANT, HINTS, WON, CUT, NFIELDS };
++extern void mr3_first(bool extra, u64 *out);
++
++enum { ELAPSED, AWAY, SWITCHES, STEPS, HIT, ENTERED, NFIELDS };
+ struct stamp {
+ 	u64 v[NFIELDS];
+ };
+@@ -110,7 +110,7 @@
+ 		w->wait[w->ops] = ktime_get_ns() - t;
+ #ifdef TRACE_TAIL
+ 		if (write)
+-			mr3_tail(0, samples[w->ops].v);
++			mr3_first(0, samples[w->ops].v);
+ #endif
+ 		if (write) {
+ 			if (atomic_inc_return(&current_w) != 1 || atomic_read(&current_r))
+@@ -158,8 +158,8 @@
+ {
+ 	unsigned int i, slow = 0;
+ #ifdef TRACE_TAIL
+-	unsigned int tries[9] = { }, wins[9] = { };
+-	unsigned int extra = 0, cut = 0, queued = 0;
++	u64 wall = 0, off = 0, switches = 0;
++	unsigned int hit[4] = { }, entered = 0, full = 0, early = 0;
+ 	u64 *sorted;
+ 	u64 threshold;
+ 
+@@ -178,34 +178,34 @@
+ #ifdef TRACE_TAIL
+ 		{
+ 			u64 *r = samples[i].v;
+-			u64 spin = r[STOP] - r[MORE];
+-			u64 queue = r[GRANT] - r[QUEUE];
+-			u64 before = r[MORE] ?: r[QUEUE];
+-			u64 base = before ? before - r[START] : 0;
+-
+-			if (!r[START] || r[HINTS] > 8 || r[WON] > 1 ||
+-			    r[CUT] > 1 || queue > wait || spin > wait ||
+-			    base > wait || base + spin + queue > wait ||
+-			    (r[MORE] && !(r[WON] ^ !!r[QUEUE])))
++			unsigned int n = r[STEPS];
++
++			if (r[ELAPSED] > wait || r[AWAY] > r[ELAPSED] ||
++			    !!r[SWITCHES] != !!r[AWAY] || r[STEPS] > 256 ||
++			    r[HIT] > 1 || (r[HIT] && !n) || r[ENTERED] > 1 ||
++			    (!r[ENTERED] && (n || r[ELAPSED])))
+ 				return -EINVAL;
+-			if (r[MORE]) {
+-				tries[r[HINTS]]++;
+-				wins[r[HINTS]] += r[WON];
+-				extra++;
+-				cut += r[CUT];
+-			}
+-			queued += !!r[QUEUE];
++			wall += r[ELAPSED];
++			off += r[AWAY];
++			switches += r[SWITCHES];
++			entered += r[ENTERED];
++			if (r[HIT])
++				hit[(n > 16) + (n > 64) + (n > 128)]++;
++			else if (n == 256)
++				full++;
++			else if (r[ENTERED])
++				early++;
+ 			if (wait >= threshold)
+-				pr_info("SLOWEST,%s,%llu,%llu,%llu,%llu,%llu,%llu\n",
+-					key, wait, base, spin, queue, r[HINTS], r[WON]);
++				pr_info("SLOW,%s,%llu,%llu,%llu,%llu,%u,%llu,%llu\n",
++					key, wait, r[ELAPSED], r[AWAY], r[SWITCHES],
++					n, r[HIT], r[ENTERED]);
+ 		}
+ #endif
+ 	}
+ #ifdef TRACE_TAIL
+-	pr_info("STAGES,%s,%u,%u,%u,%llu\n", key, extra, cut, queued, threshold);
+-	for (i = 2; i <= 8; i++)
+-		if (tries[i])
+-			pr_info("HINT,%s,%u,%u,%u\n", key, i, tries[i], wins[i]);
++	pr_info("INITIAL,%s,%u,%u,%u,%u,%u,%u,%u,%llu,%llu,%llu\n",
++		key, entered, full, early, hit[0], hit[1], hit[2], hit[3],
++		wall, off, switches);
+ #endif
+ 	pr_info("OVER2,%s,%u,%u\n", key, w->ops, slow);
+ 	return 0;
+@@ -217,7 +217,7 @@
+ 	u64 writes = 0;
+ 
+ #ifdef TRACE_TAIL
+-	mr3_tail(policy, NULL);
++	mr3_first(policy, NULL);
+ #endif
+ 	generation = 0;
+ 	inverse = ~0ULL;
+@@ -288,9 +288,9 @@
+ 	samples = kvcalloc(LIMIT, sizeof(*samples), GFP_KERNEL);
+ 	if (!samples)
+ 		goto out;
+-	for (i = 0; i < 4; i++) {
+-		static const char * const keys[] = { "short", "spread", "wide", "cap" };
+-		unsigned int index = (order + i) % 4;
++	for (i = 0; i < 6; i++) {
++		static const char * const keys[] = { "short", "spread" };
++		unsigned int index = (order + i) % 2;
+ 
+ 		ret = trial(keys[index], index);
+ 		if (ret)

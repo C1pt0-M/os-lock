@@ -1,0 +1,77 @@
+Check the embedded reader on the compact x86-64 task layout.
+Apply after the spill test delta for the same probe.
+---
+--- a/join_test.c
++++ b/join_test.c
+@@ -41,6 +41,11 @@
+ #define WAIT(i, evt) CHECK(wait_for_completion_timeout(&peers[i].evt, 5 * HZ))
+ #define START(i) do { CHECK(!start_peer(i)); WAIT(i, ready); } while (0)
+ 
++static bool spill_idle(void)
++{
++	return !current->thread.paired_spill.link.lock && !current->paired_drain;
++}
++
+ static int actor(void *arg)
+ {
+ 	struct peer *t = arg;
+@@ -80,8 +85,8 @@
+ 	case R:
+ 		current->paired_fail_alloc = true;
+ 		read_lock(&a);
+-		if (current->paired_spill.owner != current ||
+-		    current->paired_spill.link.lock != &a.backend || current->paired_readers)
++		if (!current->thread.paired_spill.source.embedded ||
++		    current->thread.paired_spill.link.lock != &a.backend || current->paired_readers)
+ 			atomic_inc(&bad);
+ 		if (paired_mr_read_guarded(&b, &gb)) {
+ 			atomic_inc(&bad);
+@@ -101,8 +106,9 @@
+ 		lock = id == RA ? &a : &b;
+ 		current->paired_fail_alloc = true;
+ 		read_lock(&lock->front);
+-		if (current->paired_spill.owner != current ||
+-		    current->paired_spill.link.lock != &lock->backend || current->paired_readers)
++		if (!current->thread.paired_spill.source.embedded ||
++		    current->thread.paired_spill.link.lock != &lock->backend ||
++		    current->paired_readers)
+ 			atomic_inc(&bad);
+ 		complete(&t->ready);
+ 		wait_for_completion(&t->drop);
+@@ -121,7 +127,8 @@
+ 		complete(&t->ready);
+ 		t->rc = paired_mr_read_interruptible(&a);
+ 		if (!t->rc) {
+-			if (current->paired_spill.owner != current)
++			if (!current->thread.paired_spill.source.embedded ||
++			    current->thread.paired_spill.link.lock != &a.backend)
+ 				atomic_inc(&bad);
+ 			read_unlock(&a);
+ 		}
+@@ -129,7 +136,7 @@
+ 	}
+ 	if (id >= WB)
+ 		flush_signals(current);
+-	if (current->paired_spill.owner || current->paired_fail_alloc ||
++	if (!spill_idle() || current->paired_fail_alloc ||
+ 	    current->paired_counted || current->paired_readers ||
+ 	    current->prio != current->normal_prio || current->mr_sources ||
+ 	    current->mr_notify || current->pi_blocked_on || current->pi_top_task)
+@@ -360,7 +367,7 @@
+ 		rwlock_init_paired(p);
+ 		current->paired_fail_alloc = true;
+ 		read_lock(p);
+-		if (current->paired_fail_alloc || current->paired_spill.owner ||
++		if (current->paired_fail_alloc || !spill_idle() ||
+ 		    current->paired_counted || !current->paired_readers)
+ 			goto out;
+ 	}
+@@ -368,7 +375,7 @@
+ out:
+ 	while (held)
+ 		read_unlock(&pool[--held]);
+-	CHECK(!ret && !current->paired_spill.owner && !current->paired_counted);
++	CHECK(!ret && spill_idle() && !current->paired_counted);
+ 	pr_info("SPILL_CHAIN rounds=%u reserved=8 task_readers=3 guarded=2\n", rounds);
+ 	pr_info("JOIN_PASS rounds=%u cpus=%u\n", rounds, num_online_cpus());
+ 	return 0;

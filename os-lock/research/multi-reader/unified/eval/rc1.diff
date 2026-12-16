@@ -1,0 +1,215 @@
+Run the RC1 rwlock loads and chains through the paired MR interface.
+Keep the independent lock for timing controls, use 5000 ops per worker.
+---
+--- a/rwlock_pi_test.c
++++ b/rwlock_pi_test.c
+@@ -35,15 +35,22 @@
+ struct test_lock {
+ 	rwlock_t native;
+ 	rwlock_pi_t pi;
++	struct rwlock_pi_pair pair;
+ };
+ static void init_lock(struct test_lock *l)
+ {
+ 	rwlock_init(&l->native);
+ 	rwlock_init_pi(&l->pi);
++	rwlock_init_paired(&l->pair);
+ }
+ static void take(struct test_lock *l, bool write)
+ {
+-	if (kind) {
++	if (kind == 2) {
++		if (write)
++			write_lock(&l->pair);
++		else
++			read_lock(&l->pair);
++	} else if (kind) {
+ 		if (write)
+ 			pi_write_lock(&l->pi);
+ 		else
+@@ -57,7 +64,12 @@
+ }
+ static void drop(struct test_lock *l, bool write)
+ {
+-	if (kind) {
++	if (kind == 2) {
++		if (write)
++			write_unlock(&l->pair);
++		else
++			read_unlock(&l->pair);
++	} else if (kind) {
+ 		if (write)
+ 			pi_write_unlock(&l->pi);
+ 		else
+@@ -71,6 +83,8 @@
+ }
+ static int attempt(struct test_lock *l, bool write)
+ {
++	if (kind == 2)
++		return write ? write_trylock(&l->pair) : read_trylock(&l->pair);
+ 	return kind ? (write ? pi_write_trylock(&l->pi) :
+ 			       pi_read_trylock(&l->pi)) :
+ 		      (write ? write_trylock(&l->native) :
+@@ -349,7 +363,7 @@
+ 	task_cputime_adjusted(current, &u0, &k0);
+ 	while (s->duration_ns ?
+ 		       ktime_get_ns() - s->start_ns < s->duration_ns :
+-		       w->ops < 25000) {
++		       w->ops < 5000) {
+ 		u64 requested;
+ 
+ 		/* Leave chances to claim an idle Gate as well as contended ones. */
+@@ -395,7 +409,7 @@
+ 		if (s->long_readers && !write) {
+ 			usleep_range(500, 1000);
+ #ifdef CONFIG_RWLOCK_PI
+-			if (atomic_read(&s->lock.pi.readers) > 0)
++			if (mr3_closed(&s->lock.pair.backend))
+ 				w->drains++;
+ #endif
+ 		} else {
+@@ -494,7 +508,7 @@
+ 	};
+ 	int c;
+ 
+-	if (kind != 1 || num_online_cpus() < 2)
++	if (kind != 2 || num_online_cpus() < 2)
+ 		return -EOPNOTSUPP;
+ 	if (!reliability_secs || reliability_secs > 60)
+ 		return -EINVAL;
+@@ -506,7 +520,7 @@
+ 			struct load_worker w[16];
+ 		} *run = kzalloc(sizeof(*run), GFP_KERNEL);
+ 		struct load_shared *s;
+-		int cpu, n, i, idle, bad = 0, moved[2] = {};
++		int cpu, n, i, bad = 0, moved[2] = {};
+ 		u64 try_ok[2] = {}, try_fail[2] = {}, drains = 0, writes = 0;
+ 		bool read_ok, write_ok;
+ 
+@@ -521,7 +535,6 @@
+ 		s->mixed_try = cases[c].mixed_try;
+ 		s->migrate = cases[c].migrate;
+ 		init_lock(&s->lock);
+-		idle = atomic_read(&s->lock.pi.readers);
+ 		init_completion(&s->start);
+ 		cpu = cpumask_first(cpu_online_mask);
+ 		for (n = 0; n < s->nr + cases[c].nw; n++) {
+@@ -568,10 +581,14 @@
+ 				drop(&s->lock, true);
+ 			bad += !read_ok || !write_ok;
+ 		}
+-		bad += atomic_read(&s->lock.pi.readers) != idle ||
+-		       (unsigned long)READ_ONCE(s->lock.pi.gate.owner) != RT_MUTEX_PI_TAG ||
+-		       !RB_EMPTY_ROOT(&s->lock.pi.gate.waiters.rb_root) ||
+-		       rb_first_cached(&s->lock.pi.gate.waiters) != NULL;
++		/* Successful write-try above closes the last sticky reader hints. */
++		bad += atomic_long_read(&s->lock.pair.backend.admission) != 0 ||
++		       atomic_read(&s->lock.pair.backend.writers) ||
++		       atomic_read(&s->lock.pair.untracked) ||
++		       s->lock.pair.backend.pending ||
++		       READ_ONCE(s->lock.pair.backend.gate.owner) != NULL ||
++		       !RB_EMPTY_ROOT(&s->lock.pair.backend.gate.waiters.rb_root) ||
++		       rb_first_cached(&s->lock.pair.backend.gate.waiters) != NULL;
+ 		pr_info("RLP_R2_CASE,%s,%d,%d,%llu,%d\n", cases[c].name,
+ 			s->nr, cases[c].nw, ktime_get_ns() - s->start_ns, bad);
+ 		kfree(run);
+@@ -685,7 +702,7 @@
+ struct chain {
+ 	struct mutex mutex;
+ 	struct rw_semaphore sem;
+-	rwlock_pi_t rw;
++	struct rwlock_pi_pair rw;
+ 	int order[3];
+ };
+ static void chain_take(struct chain *s, int type)
+@@ -695,7 +712,7 @@
+ 	else if (type == 1)
+ 		down_write(&s->sem);
+ 	else
+-		pi_write_lock(&s->rw);
++		write_lock(&s->rw);
+ }
+ static void chain_drop(struct chain *s, int type)
+ {
+@@ -704,7 +721,7 @@
+ 	else if (type == 1)
+ 		up_write(&s->sem);
+ 	else
+-		pi_write_unlock(&s->rw);
++		write_unlock(&s->rw);
+ }
+ static int chain_take_killable(struct chain *s, int type)
+ {
+@@ -720,7 +737,7 @@
+ 		return &s->mutex.pi_lock;
+ 	if (type == 1)
+ 		return &s->sem.pi.gate;
+-	return &s->rw.gate;
++	return &s->rw.backend.gate;
+ }
+ struct chain_peer {
+ 	struct chain *s;
+@@ -782,7 +799,7 @@
+ 			__mutex_init_pi(&s.mutex, "rlp_chain_mutex",
+ 					&keys[n][0]);
+ 			__init_rwsem_pi(&s.sem, "rlp_chain_sem", &keys[n][1]);
+-			__rwlock_init_pi(&s.rw, "rlp_chain_rw", &keys[n][2]);
++			__rwlock_init_paired(&s.rw, "rlp_chain_rw", &keys[n][2]);
+ 			memcpy(s.order, orders[n], sizeof(s.order));
+ 			base = READ_ONCE(current->prio);
+ 			chain_take(&s, s.order[0]);
+@@ -874,7 +891,7 @@
+ 
+ 			__mutex_init_pi(&s.mutex, "rlp_cc_mutex", &keys[n][0]);
+ 			__init_rwsem_pi(&s.sem, "rlp_cc_sem", &keys[n][1]);
+-			__rwlock_init_pi(&s.rw, "rlp_cc_rw", &keys[n][2]);
++			__rwlock_init_paired(&s.rw, "rlp_cc_rw", &keys[n][2]);
+ 			memcpy(s.order, orders[n], sizeof(s.order));
+ 			top = chain_rtm(&s, s.order[2]);
+ 			base = READ_ONCE(current->prio);
+@@ -960,9 +977,9 @@
+ 				put_task_struct(p[i].task);
+ 			}
+ 			if (!ret) {
+-				rw_free = pi_write_trylock(&s.rw) != 0;
++				rw_free = write_trylock(&s.rw) != 0;
+ 				if (rw_free)
+-					pi_write_unlock(&s.rw);
++					write_unlock(&s.rw);
+ 				ok &= after_drop == base &&
+ 				      p[0].boost == 98 && p[1].boost == 98 &&
+ 				      p[0].after_outer == p[0].base &&
+@@ -1019,7 +1036,7 @@
+ 			p[W_MID].fifo_low = true;
+ 			__mutex_init_pi(&s.mutex, "rlp_mc_mutex", &keys[n][0]);
+ 			__init_rwsem_pi(&s.sem, "rlp_mc_sem", &keys[n][1]);
+-			__rwlock_init_pi(&s.rw, "rlp_mc_rw", &keys[n][2]);
++			__rwlock_init_paired(&s.rw, "rlp_mc_rw", &keys[n][2]);
+ 			memcpy(s.order, orders[n], sizeof(s.order));
+ 			top = chain_rtm(&s, s.order[2]);
+ 			chain_take(&s, s.order[0]);
+@@ -1100,9 +1117,9 @@
+ 				put_task_struct(p[i].task);
+ 			}
+ 			after_drop = READ_ONCE(current->prio);
+-			rw_free = pi_write_trylock(&s.rw) != 0;
++			rw_free = write_trylock(&s.rw) != 0;
+ 			if (rw_free)
+-				pi_write_unlock(&s.rw);
++				write_unlock(&s.rw);
+ 			ok &= after_drop == base && p[L1].boost == 115 &&
+ 			      p[L1].after_outer == 115 && p[L2].boost == 115 &&
+ 			      p[L2].after_outer == 115 && !mutex_is_locked(&s.mutex) &&
+@@ -1331,6 +1348,12 @@
+ {
+ 	cpumask_var_t saved;
+ 	int ret;
++	if ((suite != 3 && suite != 4 && suite != 1 && suite != 7 &&
++	     suite != 8 && suite != 9) || kind < 0 || kind > 2 ||
++	    (kind != 2 && suite != 3 && suite != 4))
++		return -EINVAL;
++	pr_info("B3_RUN suite=%d kind=%d pair=%zu task=%zu\n",
++		suite, kind, sizeof(struct rwlock_pi_pair), sizeof(struct task_struct));
+ 	if (!alloc_cpumask_var(&saved, GFP_KERNEL))
+ 		return -ENOMEM;
+ 	cpumask_copy(saved, current->cpus_ptr);

@@ -1,0 +1,68 @@
+--- a/mix.c
++++ b/mix.c
+@@ -16,7 +16,6 @@
+ #define LIMIT 262144
+ #define WINDOW (400 * NSEC_PER_MSEC)
+ enum { SINGLE, DIRECT, PAIR, PATHS };
+-static const char * const names[] = { "single", "mr", "pair" };
+ static int order;
+ module_param(order, int, 0444);
+ static rwlock_pi_t single;
+@@ -211,7 +210,7 @@
+ {
+ 	int i, ret = -ENOMEM;
+ 
+-	if (order < 0 || order >= PATHS || num_online_cpus() != 4)
++	if (order < 0 || order >= PATHS || (num_online_cpus() != 4 && num_online_cpus() != 8))
+ 		return -EINVAL;
+ 	for (i = 0; i < N; ++i) {
+ 		workers[i].wait = kvcalloc(LIMIT, sizeof(u64), GFP_KERNEL);
+@@ -221,39 +220,22 @@
+ 	rwlock_init_pi(&single);
+ 	mr3_init(&direct);
+ 	readers = 7;
+-	for (i = 0; i < PATHS; i++) {
+-		path = (order + i) % PATHS;
++	path = PAIR;
++	for (i = 0; i < 5; i++) {
++		static const char * const labels[] = {
++			"short", "local", "spread", "both", "shared"
++		};
++		int j = (i + order * 2) % 5;
++
+ 		timed = false;
+-		ret = trial(names[path], 256, 0);
++		ret = trial(labels[j], j, 0);
+ 		if (ret)
+ 			goto out;
+ 		timed = true;
+-		ret = trial(names[path], 256, 0);
++		ret = trial(labels[j], j, 0);
+ 		if (ret)
+ 			goto out;
+ 	}
+-#ifdef DIAG
+-	{
+-		static const struct {
+-			const char *key;
+-			unsigned int rb, db;
+-		} tests[] = {
+-			{ "queue", 0, 0 }, { "short", 16, 0 },
+-			{ "long", 1024, 0 }, { "dr16", 256, 16 },
+-			{ "dr64", 256, 64 }, { "dr256", 256, 256 },
+-		};
+-
+-		path = PAIR;
+-		timed = false;
+-		for (i = 0; i < ARRAY_SIZE(tests); ++i) {
+-			int j = (i + 2 * order) % ARRAY_SIZE(tests);
+-
+-			ret = trial(tests[j].key, tests[j].rb, tests[j].db);
+-			if (ret)
+-				goto out;
+-		}
+-	}
+-#endif
+ 	pr_info("MIX_PASS order=%d\n", order);
+ out:
+ 	for (i = 0; i < N; ++i)

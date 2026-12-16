@@ -1,0 +1,40 @@
+--- a/kernel/locking/rwlock_paired_mr.h
++++ b/kernel/locking/rwlock_paired_mr.h
+@@ -152,15 +152,7 @@
+ void paired_read_lock(rwlock_t *l)
+ {
+ 	struct rwlock_pi_pair *p = pair_require(l);
+-	struct paired_reader *r = current->paired_readers;
+ 
+-	/* MR validates context and publishes owner. On a warm, single
+-	 * acquisition the task and next pointers need no updates.
+-	 */
+-	if (likely(r && !r->guard.owner)) {
+-		mr3_read_lock(&p->backend, &r->guard);
+-		return;
+-	}
+ 	pair_read(p, PAIR_BLOCK);
+ }
+ EXPORT_SYMBOL(paired_read_lock);
+@@ -231,21 +223,11 @@
+ 
+ void paired_read_unlock(rwlock_t *l)
+ {
+-	struct paired_reader *r;
+ 	struct rwlock_pi_pair *p;
+ 
+ 	if (WARN_ON_ONCE(!rwlock_pair_valid(l)))
+ 		return;
+ 	p = container_of(l, struct rwlock_pi_pair, front);
+-	r = current->paired_readers;
+-	/* The MR fast path checks context before touching the bucket.
+-	 * The slow path validates it before making any list changes.
+-	 */
+-	if (likely(r && r->guard.owner == current && !r->next &&
+-		   r->guard.link.lock == &p->backend && !pair_borrowed(r))) {
+-		mr3_read_unlock(&p->backend, &r->guard);
+-		return;
+-	}
+ 	WARN_ON_ONCE(pair_release_read(p));
+ }
+ EXPORT_SYMBOL(paired_read_unlock);

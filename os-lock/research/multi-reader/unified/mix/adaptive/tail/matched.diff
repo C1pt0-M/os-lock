@@ -1,0 +1,29 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -458,6 +458,17 @@
+ 	return 0;
+ }
+ 
++/* Test guest only. The module sets this between joined trials. */
++static unsigned int bench_min = 2;
++
++void mr3_bench_min(unsigned int bits);
++void mr3_bench_min(unsigned int bits)
++{
++	if (bits == 2 || bits == 4)
++		WRITE_ONCE(bench_min, bits);
++}
++EXPORT_SYMBOL_GPL(mr3_bench_min);
++
+ /*
+  * Only after exhausting the normal budget. Sticky CPU hints can alias
+  * and outlive readers. Use them only to limit speculation, never to
+@@ -472,7 +483,7 @@
+ 	    !single_task_running())
+ 		return false;
+ 	spread = hweight_long(hints);
+-	if (spread < 2)
++	if (spread < READ_ONCE(bench_min))
+ 		return false;
+ 
+ 	/* One owner-sampling interval per additional CPU hint. */
