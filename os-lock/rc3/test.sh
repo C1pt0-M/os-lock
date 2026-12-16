@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-2.0-only
+# Usage: test.sh RC3_FAULT_OUTPUT NEW_OUTPUT
+set -euo pipefail
+export LC_ALL=C
+here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
+[[ $# == 2 ]] || { echo 'Usage: test.sh RC3_FAULT_OUTPUT NEW_OUTPUT' >&2; exit 2; }
+build=$(realpath -e -- "$1/build")
+out=$(realpath -m -- "$2")
+[[ $build$out != *[[:space:]]* && $out != "${here%/os-lock/rc3}/"* ]]
+version=$(<"$build/include/config/kernel.release")
+[[ $version == *-proj63-rc3-fault ]]
+for flag in RWLOCK_PI_PAIRED_MR_TEST PROVE_LOCKING DEBUG_RT_MUTEXES DEBUG_ATOMIC_SLEEP KASAN_GENERIC; do
+    grep -qx "CONFIG_${flag}=y" "$build/.config"
+done
+mkdir -- "$out"
+cp "$here/pressure.c" "$out/"
+cd "$out"
+echo 'obj-m := pressure.o' >Makefile
+make -s -C "$build" M="$out" LOCALVERSION= KCFLAGS=-Werror modules
+cat >init <<'INIT'
+#!/bin/busybox sh
+set -eu
+[ "$$" = 1 ] || exit 2
+trap 'rc=$?; echo GUEST_EXIT=$rc; /bin/busybox poweroff -f' EXIT
+/bin/busybox insmod /pressure.ko
+/bin/busybox rmmod pressure
+INIT
+cat >list <<LIST
+dir /bin 0755 0 0
+dir /dev 0755 0 0
+nod /dev/console 0600 0 0 c 5 1
+nod /dev/null 0666 0 0 c 1 3
+file /init $out/init 0755 0 0
+file /bin/busybox /bin/busybox 0755 0 0
+file /pressure.ko $out/pressure.ko 0644 0 0
+LIST
+"$build/usr/gen_init_cpio" -t 0 list | gzip -n >test.gz
+kernel="$build/arch/x86/boot/bzImage"
+sha256sum "$kernel" "$build/.config" pressure.c pressure.ko test.gz >SHA256SUMS
+for n in 1 4 8; do
+    echo "Testing $version on $n vCPU"
+    log="pressure-$n.serial"
+    timeout -k 5s 180s qemu-system-x86_64 -accel kvm -cpu host -m 3G -smp "$n" \
+        -nographic -no-reboot -nic none -kernel "$kernel" -initrd test.gz \
+        -append 'console=ttyS0 rdinit=/init loglevel=7 oops=panic panic=1' \
+        </dev/null 2>&1 | tr -d '\r' >"$log"
+    grep -Fq "Linux version $version " "$log"
+    grep -Fq 'KernelAddressSanitizer initialized' "$log"
+    grep -Fq "RC3_TEST cpus=$n " "$log"
+    grep -F 'RC3_CHAIN reader=49 downstream=49' "$log"
+    grep -F 'RC3_DONATE pending=18 deep=49 loan=49 slot1=49 slot2=49 guarded=49' "$log"
+    if grep -E 'WARNING:|BUG:|Call Trace:|KASAN:|Oops:|Kernel panic|lockup|_FAIL|possible circular locking|inconsistent lock state|turning off the locking correctness validator|blocked for more than' "$log"; then
+        exit 1
+    fi
+    diff -u <(seq -f 'PRESSURE,%g,PASS' 0 31) <(sed -n 's/^.*] \(PRESSURE,.*\)$/\1/p' "$log")
+    [[ $(grep '^GUEST_EXIT=' "$log") == GUEST_EXIT=0 ]]
+    grep -q 'reboot: Power down' "$log"
+    echo "PASS $n vCPU x 32 rounds"
+done

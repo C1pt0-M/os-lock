@@ -120,7 +120,17 @@ if [[ -v build ]]; then
         cp "$repo/os-lock/pi_matrix.c" "$out/modules/"
         echo 'obj-m += pi_matrix.o' >>"$out/modules/Makefile"
     fi
-    if $rc2; then "$repo/os-lock/rc2/modules.sh" "$out/modules"; fi
+    if $rc2; then
+        "$repo/os-lock/rc2/modules.sh" "$out/modules"
+        if grep -q -- '-proj63-rc3' "$build/include/config/kernel.release"; then
+            patch -s --batch --fuzz=0 -d "$out/modules" -p1 <"$repo/os-lock/rc3/modules.diff"
+            if grep -qx 'CONFIG_KASAN=y' "$build/.config"; then
+                # KASAN redzones push these module-init frames over 2 KiB.
+                patch -s --batch --fuzz=0 "$out/modules/rwlock_pi_test.c" <"$repo/os-lock/rc2/stack.diff"
+                patch -s --batch --fuzz=0 -d "$out/modules" -p1 <"$repo/os-lock/rc3/fault-stack.diff"
+            fi
+        fi
+    fi
     if ! make -C "$build" M="$out/modules" LOCALVERSION= KCFLAGS=-Werror modules >"$out/build.log" 2>&1; then
         tail -n 30 "$out/build.log" >&2; fail 'Module build failed.'
     fi
