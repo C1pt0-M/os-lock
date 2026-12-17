@@ -122,12 +122,12 @@ if [[ -v build ]]; then
     fi
     if $rc2; then
         "$repo/os-lock/rc2/modules.sh" "$out/modules"
-        if grep -Eq -- '-proj63-rc([345678]|1[012])' "$build/include/config/kernel.release"; then
+        if grep -Eq -- '-proj63-rc([345678]|1[0-3])' "$build/include/config/kernel.release"; then
             patch -s --batch --fuzz=0 -d "$out/modules" -p1 <"$repo/os-lock/rc3/modules.diff"
-            if grep -Eq -- '-proj63-rc([5678]|1[012])' "$build/include/config/kernel.release"; then
+            if grep -Eq -- '-proj63-rc([5678]|1[0-3])' "$build/include/config/kernel.release"; then
                 patch -s --batch --fuzz=0 -d "$out/modules" -p1 <"$repo/os-lock/rc5/order.diff"
             fi
-            if grep -Eq -- '-proj63-rc([678]|1[012])' "$build/include/config/kernel.release"; then
+            if grep -Eq -- '-proj63-rc([678]|1[0-3])' "$build/include/config/kernel.release"; then
                 patch -s --batch --fuzz=0 -d "$out/modules" -p1 <"$repo/os-lock/rc6/writers.diff"
             fi
             if grep -qx 'CONFIG_KASAN=y' "$build/.config"; then
