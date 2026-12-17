@@ -69,7 +69,11 @@ int main(void)
 	for (n = 1; n <= 16; n++)
 		for (p = 0; p <= 65; p++) {
 			cap = mr3_drain_budget(n, p);
+#ifdef MR3_DRAIN_EXTRA
+			if (p && p < n && n > 4)
+#else
 			if (p == 1 && n > 4)
+#endif
 				cap = 2048;
 			check(n, p, NONE, 0, p ? cap : 0);
 		}
@@ -87,7 +91,19 @@ int main(void)
 		check(8, 1, WRITER, i, next < 512 ? 512 : next);
 #endif
 		check(8, 1, OFFLINE, i, next < 512 ? 512 : next);
+#ifdef MR3_DRAIN_EXTRA
+		check(8, 2, ONE_LEFT, i, 2048);
+		check(8, 8, ONE_LEFT, i, i <= 512 ? 2048 : 512);
+		check(8, 7, WRITER, i, next < 512 ? 512 : next);
+		check(8, 7, BACKLOG, i, 512);
+		check(8, 7, OFFLINE, i, next < 512 ? 512 : next);
+		check(8, 7, EMPTY, i, i);
+		check(8, 7, LOCAL, i, next);
+		check(8, 7, PRIO, i, i);
+		check(8, 7, RESCHED, i, i);
+#else
 		check(8, 2, ONE_LEFT, i, i <= 512 ? 2048 : 512);
+#endif
 	}
 	printf("PASS %u drain limits, exits and contention changes\n", checks);
 	return 0;

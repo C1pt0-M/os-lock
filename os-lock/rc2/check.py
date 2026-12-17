@@ -32,7 +32,7 @@ def check(text, quick, duration=None):
     states = re.findall(r'^RC2_STATE,(.*)', text, re.M)
     require(len(states) == 1 and (duration or 'RC2_STATE,' in post), 'final lockdep state')
     version, *flags = states[0].split(',')
-    require(re.fullmatch(r'5\.10\.\d+-proj63-(?:rc2(?:-short|-debug)?|rc3(?:-fault|-debug)?|rc(?:[45678]|1[01])(?:-fault|-perf)?)', version)
+    require(re.fullmatch(r'5\.10\.\d+-proj63-(?:rc2(?:-short|-debug)?|rc3(?:-fault|-debug)?|rc(?:[45678]|1[012])(?:-fault|-perf)?)', version)
             and 'Linux version ' + version + ' ' in text, 'version mismatch')
     debug = version.endswith(('-debug', '-fault'))
     require(flags == ['1' if debug else '0'] * 3 + ['8' if duration else '4'], 'debug configuration')
@@ -45,9 +45,9 @@ def check(text, quick, duration=None):
         require(rows(tag) == [list(map(str, row)) for row in expected], tag)
 
     queues = [(10, 0), (6, 1), (8, 0), (6, 1), (6, 0)]
-    if re.search(r'-rc(?:[5678]|1[01])', version):
+    if re.search(r'-rc(?:[5678]|1[012])', version):
         queues.append((8, 2))
-    if re.search(r'-rc(?:[678]|1[01])', version):
+    if re.search(r'-rc(?:[678]|1[012])', version):
         queues.extend([(6, 4), (6, 3)])
     exact('QUEUE', [(n, i, readers, writers) for n in range(10)
                     for i, (readers, writers) in enumerate(queues)])
