@@ -9,7 +9,7 @@ build=$(realpath -e -- "$1/build")
 out=$(realpath -m -- "$2")
 [[ $build$out != *[[:space:]]* && $out != "${here%/os-lock/rc8}/"* ]]
 version=$(<"$build/include/config/kernel.release")
-[[ $version == *-proj63-rc8-fault || $version == *-proj63-rc1[01]-fault ]]
+[[ $version == *-proj63-rc8-fault || $version == *-proj63-rc1[012]-fault ]]
 for flag in RWLOCK_PI_PAIRED_MR_TEST PROVE_LOCKING DEBUG_RT_MUTEXES DEBUG_ATOMIC_SLEEP KASAN_GENERIC; do
     grep -qx "CONFIG_${flag}=y" "$build/.config"
 done
