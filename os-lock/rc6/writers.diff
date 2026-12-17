@@ -1,0 +1,114 @@
+--- a/queue.c
++++ b/queue.c
+@@ -10,8 +10,11 @@
+ 
+ #define ROUNDS 10
+ 
+-enum scenario { CAP, BARRIER, DONATE, OVERTAKE, CANCEL, TWO_WRITERS, SCENARIOS };
+-enum role { READER, WRITER, FIFO_WRITER, KILL_WRITER, KILL_READER };
++enum scenario {
++	CAP, BARRIER, DONATE, OVERTAKE, CANCEL, TWO_WRITERS,
++	WRITER_RUN, CANCEL_MIDDLE, SCENARIOS
++};
++enum role { READER, WRITER, FIFO_WRITER, KILL_WRITER, KILL_READER, CANCEL_WRITER };
+ static DEFINE_PAIRED_RWLOCK(lock);
+ static struct completion drop;
+ static atomic_t reads, live, errors, writes;
+@@ -19,6 +22,7 @@
+ 	struct task_struct *task;
+ 	struct completion done;
+ 	enum role role;
++	int prior_reads, prior_writes;
+ 	int rc;
+ } actors[10];
+ 
+@@ -28,7 +32,8 @@
+ 
+ 	if (a->role == FIFO_WRITER || a->role == KILL_WRITER)
+ 		sched_set_fifo(current);
+-	if (a->role == KILL_READER || a->role == KILL_WRITER)
++	if (a->role == KILL_READER || a->role == KILL_WRITER ||
++	    a->role == CANCEL_WRITER)
+ 		allow_signal(SIGKILL);
+ 	if (a->role == READER || a->role == KILL_READER) {
+ 		if (a->role == READER)
+@@ -43,16 +48,14 @@
+ 			read_unlock(&lock);
+ 		}
+ 	} else {
+-		if (a->role == KILL_WRITER)
++		if (a->role == KILL_WRITER || a->role == CANCEL_WRITER)
+ 			a->rc = paired_mr_write_interruptible(&lock);
+ 		else
+ 			write_lock(&lock);
+ 		if (!a->rc) {
+-			int before = a == &actors[7] ? 6 : 3;
+-
+-			if (atomic_read(&live) ||
+-			    atomic_read(&reads) != (a->role == WRITER ? before : 0) ||
+-			    atomic_read(&writes) != (a == &actors[7]))
++			if (atomic_read(&live) || a->role == CANCEL_WRITER ||
++			    atomic_read(&reads) != a->prior_reads ||
++			    atomic_read(&writes) != a->prior_writes)
+ 				atomic_inc(&errors);
+ 			atomic_inc(&writes);
+ 			write_unlock(&lock);
+@@ -128,9 +131,13 @@
+ static int trial(enum scenario mode, int round)
+ {
+ 	bool two = mode == TWO_WRITERS;
+-	int i, line = 0, nr = (two || mode == CAP) ? 10 : mode == DONATE ? 8 : 7;
+-	int writers = two ? 2 : (mode == BARRIER || mode == OVERTAKE);
+-	int readers = nr - writers - (mode == CANCEL);
++	bool cancel = mode == CANCEL_MIDDLE;
++	bool burst = cancel || mode == WRITER_RUN;
++	int i, line = 0, nr = (two || burst || mode == CAP) ? 10 :
++			    mode == DONATE ? 8 : 7;
++	int writers = burst ? 4 - cancel : two ? 2 :
++		      (mode == BARRIER || mode == OVERTAKE);
++	int readers = nr - writers - (mode == CANCEL) - cancel;
+ 	bool held = true;
+ 
+ 	init_completion(&drop);
+@@ -149,6 +156,12 @@
+ 			role = FIFO_WRITER;
+ 		if (mode == CANCEL && i == 3)
+ 			role = KILL_READER;
++		/* Hold the first three readers across the entire writer queue. */
++		if (burst && i >= 3 && i <= 6)
++			role = cancel && i == 5 ? CANCEL_WRITER : WRITER;
++		actors[i].prior_reads = role == WRITER ? (two && i == 7 ? 6 : 3) : 0;
++		actors[i].prior_writes = burst && role == WRITER ?
++			i - 3 - (cancel && i > 5) : (two && i == 7);
+ 		CHECK(spawn(i, role));
+ 		UNTIL(queued(i));
+ 	}
+@@ -159,17 +172,23 @@
+ 		UNTIL(completion_done(&actors[3].done));
+ 		CHECK(actors[3].rc == -EINTR);
+ 	}
+-	if (two)
+-		CHECK(atomic_read(&lock.backend.writers) == 2);
++	if (cancel) {
++		CHECK(atomic_read(&lock.backend.writers) == 4);
++		CHECK(!send_sig(SIGKILL, actors[5].task, 1));
++		UNTIL(completion_done(&actors[5].done));
++		CHECK(actors[5].rc == -EINTR && !queued(5));
++	}
++	if (two || burst)
++		CHECK(atomic_read(&lock.backend.writers) == writers);
+ 	write_unlock(&lock);
+ 	held = false;
+-	if (mode == BARRIER || two) {
++	if (mode == BARRIER || two || burst) {
+ 		UNTIL(mr3_closed(&lock.backend) && READ_ONCE(lock.backend.pending) == 3 &&
+ 		      atomic_read(&reads) == 3);
+ 		CHECK(!atomic_read(&writes));
+-		UNTIL(atomic_read(&lock.backend.writers) == (two ? 1 : 0));
++		UNTIL(atomic_read(&lock.backend.writers) == writers - 1);
+ 		for (i = 4; i < nr; i++)
+-			CHECK(queued(i));
++			CHECK(queued(i) == !(cancel && i == 5));
+ 	} else {
+ 		UNTIL(atomic_read(&reads) == readers);
+ 	}
