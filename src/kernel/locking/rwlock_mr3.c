@@ -15,8 +15,10 @@
 
 #define MR3_BITS 3
 #define MR3_BATCH 8
-/* Keep speculative reads short. Spend the longer budget in queue. */
+/* Before enqueue a reader can still join an open read phase. */
 #define MR3_READ_RETRIES 16
+#define MR3_SOLO_RETRIES 128
+#define MR3_SHORT_DRAIN_RETRIES 128
 #define MR3_DRAIN_RETRIES 512
 #define MR3_GRANT_LIMIT 8
 #define MR3_WRITE_RETRIES 256
@@ -195,14 +197,19 @@ static __always_inline bool mr3_retry(struct rwlock_mr3 *l, unsigned int left)
 
 static bool mr3_retry_read(struct rwlock_mr3 *l, struct mr3_guard *g)
 {
+	unsigned int cpus = num_online_cpus();
 	unsigned int i;
 
-	if (num_online_cpus() < 2 || atomic_read(&l->writers))
+	if (cpus < 2 || atomic_read(&l->writers))
 		return false;
 	/* Never extend a wait behind an announced writer. The bucket
 	 * admission check remains authoritative after each open sample.
 	 */
-	for (i = MR3_READ_RETRIES; mr3_retry(l, i); i--) {
+	i = cpus <= MR3_SMALL_CPUS && single_task_running() ?
+	    MR3_SOLO_RETRIES : MR3_READ_RETRIES;
+	for (; mr3_retry(l, i); i--) {
+		if (i > MR3_READ_RETRIES && !(i & 15) && !single_task_running())
+			break;
 		if (atomic_read(&l->writers))
 			break;
 		if (!mr3_closed(l) && mr3_admit(l, g, false))
@@ -472,8 +479,12 @@ static int mr3_drain_slow(struct rwlock_mr3 *l, bool interruptible,
 {
 	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(changed);
 	unsigned long candidates = snapshot;
-	unsigned int left = !interruptible && num_online_cpus() > 1 ?
-			    MR3_DRAIN_RETRIES : 0;
+	unsigned int cpus = num_online_cpus();
+	unsigned int left = 0;
+
+	if (!interruptible && cpus > 1)
+		left = cpus <= MR3_SMALL_CPUS ? MR3_SHORT_DRAIN_RETRIES :
+					       MR3_DRAIN_RETRIES;
 
 	while (candidates) {
 		int prio = READ_ONCE(current->prio);

@@ -45,6 +45,9 @@ struct rt_mutex_waiter {
 struct mr3_guard;
 struct rwlock_mr3;
 
+/* Online CPU count selects a polling budget, never admission. */
+#define MR3_SMALL_CPUS 4
+
 bool rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard);
 unsigned int rt_mutex_mr_grant(struct rwlock_mr3 *l, unsigned int limit);
 bool mr3_register_peer(struct rwlock_mr3 *l, struct mr3_guard *guard,

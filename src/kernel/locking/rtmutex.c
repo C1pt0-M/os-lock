@@ -1369,6 +1369,7 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
 #ifdef CONFIG_RWLOCK_PI_MULTI
 /* Only MR slow readers carry a guard. Grants commit under wait_lock. */
 #define MR_GATE_RETRIES 8192
+#define MR_GATE_SHORT_RETRIES 1024
 struct mr_reader_waiter {
 	struct rt_mutex_waiter waiter;
 	struct mr3_guard *guard;
@@ -1431,6 +1432,12 @@ bool __sched rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard)
 		}
 		/* Chain walk may drop wait_lock. Publish the type only now. */
 		w->mr_reader = guard != NULL;
+		/*
+		 * Let queued readers sleep for the batch wake on small
+		 * systems. Only writers retain a short handoff budget.
+		 */
+		if (num_online_cpus() <= MR3_SMALL_CPUS)
+			left = guard ? 0 : MR_GATE_SHORT_RETRIES;
 		while (!r.granted && !try_to_take_rt_mutex(lock, current, w)) {
 			/*
 			 * Stay runnable while polling. A wake can be a no-op

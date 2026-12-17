@@ -1,0 +1,86 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -15,8 +15,10 @@
+ 
+ #define MR3_BITS 3
+ #define MR3_BATCH 8
+-/* Keep speculative reads short. Spend the longer budget in queue. */
++/* Before enqueue a reader can still join an open read phase. */
+ #define MR3_READ_RETRIES 16
++#define MR3_SOLO_RETRIES 128
++#define MR3_SHORT_DRAIN_RETRIES 128
+ #define MR3_DRAIN_RETRIES 512
+ #define MR3_GRANT_LIMIT 8
+ #define MR3_WRITE_RETRIES 256
+@@ -195,14 +197,19 @@
+ 
+ static bool mr3_retry_read(struct rwlock_mr3 *l, struct mr3_guard *g)
+ {
++	unsigned int cpus = num_online_cpus();
+ 	unsigned int i;
+ 
+-	if (num_online_cpus() < 2 || atomic_read(&l->writers))
++	if (cpus < 2 || atomic_read(&l->writers))
+ 		return false;
+ 	/* Never extend a wait behind an announced writer. The bucket
+ 	 * admission check remains authoritative after each open sample.
+ 	 */
+-	for (i = MR3_READ_RETRIES; mr3_retry(l, i); i--) {
++	i = cpus <= MR3_SMALL_CPUS && single_task_running() ?
++	    MR3_SOLO_RETRIES : MR3_READ_RETRIES;
++	for (; mr3_retry(l, i); i--) {
++		if (i > MR3_READ_RETRIES && !(i & 15) && !single_task_running())
++			break;
+ 		if (atomic_read(&l->writers))
+ 			break;
+ 		if (!mr3_closed(l) && mr3_admit(l, g, false))
+@@ -472,8 +479,12 @@
+ {
+ 	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(changed);
+ 	unsigned long candidates = snapshot;
+-	unsigned int left = !interruptible && num_online_cpus() > 1 ?
+-			    MR3_DRAIN_RETRIES : 0;
++	unsigned int cpus = num_online_cpus();
++	unsigned int left = 0;
++
++	if (!interruptible && cpus > 1)
++		left = cpus <= MR3_SMALL_CPUS ? MR3_SHORT_DRAIN_RETRIES :
++					       MR3_DRAIN_RETRIES;
+ 
+ 	while (candidates) {
+ 		int prio = READ_ONCE(current->prio);
+--- a/kernel/locking/rtmutex.c
++++ b/kernel/locking/rtmutex.c
+@@ -1369,6 +1369,7 @@
+ #ifdef CONFIG_RWLOCK_PI_MULTI
+ /* Only MR slow readers carry a guard. Grants commit under wait_lock. */
+ #define MR_GATE_RETRIES 8192
++#define MR_GATE_SHORT_RETRIES 1024
+ struct mr_reader_waiter {
+ 	struct rt_mutex_waiter waiter;
+ 	struct mr3_guard *guard;
+@@ -1431,6 +1432,12 @@
+ 		}
+ 		/* Chain walk may drop wait_lock. Publish the type only now. */
+ 		w->mr_reader = guard != NULL;
++		/*
++		 * Let queued readers sleep for the batch wake on small
++		 * systems. Only writers retain a short handoff budget.
++		 */
++		if (num_online_cpus() <= MR3_SMALL_CPUS)
++			left = guard ? 0 : MR_GATE_SHORT_RETRIES;
+ 		while (!r.granted && !try_to_take_rt_mutex(lock, current, w)) {
+ 			/*
+ 			 * Stay runnable while polling. A wake can be a no-op
+--- a/kernel/locking/rtmutex_common.h
++++ b/kernel/locking/rtmutex_common.h
+@@ -45,6 +45,9 @@
+ struct mr3_guard;
+ struct rwlock_mr3;
+ 
++/* Online CPU count selects a polling budget, never admission. */
++#define MR3_SMALL_CPUS 4
++
+ bool rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard);
+ unsigned int rt_mutex_mr_grant(struct rwlock_mr3 *l, unsigned int limit);
+ bool mr3_register_peer(struct rwlock_mr3 *l, struct mr3_guard *guard,
