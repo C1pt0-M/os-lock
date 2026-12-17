@@ -84,10 +84,15 @@ static inline void rt_mutex_clear_owner(struct rt_mutex *lock)
 	WRITE_ONCE(lock->owner, rt_mutex_owner_encode(lock, NULL));
 }
 
+/*
+ * wait_lock serializes slow-path writers, but owner probes and fast-path
+ * cmpxchg can still observe the word. Keep the owner and flags together.
+ */
 static inline void clear_rt_mutex_waiters(struct rt_mutex *lock)
 {
-	lock->owner = (struct task_struct *)
-			((unsigned long)lock->owner & ~RT_MUTEX_HAS_WAITERS);
+	unsigned long owner = (unsigned long)READ_ONCE(lock->owner);
+
+	WRITE_ONCE(lock->owner, (struct task_struct *)(owner & ~RT_MUTEX_HAS_WAITERS));
 }
 
 static void fixup_rt_mutex_waiters(struct rt_mutex *lock, bool acquire_lock)
@@ -259,8 +264,9 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
 
 static inline void mark_rt_mutex_waiters(struct rt_mutex *lock)
 {
-	lock->owner = (struct task_struct *)
-			((unsigned long)lock->owner | RT_MUTEX_HAS_WAITERS);
+	unsigned long owner = (unsigned long)READ_ONCE(lock->owner);
+
+	WRITE_ONCE(lock->owner, (struct task_struct *)(owner | RT_MUTEX_HAS_WAITERS));
 }
 
 /*
@@ -1107,7 +1113,8 @@ static void mark_wakeup_next_waiter(struct wake_q_head *wake_q,
 	 * slow path making sure no task of lower priority than
 	 * the top waiter can steal this lock.
 	 */
-	lock->owner = (void *)(RT_MUTEX_HAS_WAITERS | rt_mutex_owner_tag(lock));
+	WRITE_ONCE(lock->owner,
+		   (void *)(RT_MUTEX_HAS_WAITERS | rt_mutex_owner_tag(lock)));
 
 	/*
 	 * We deboosted before waking the top waiter task such that we don't
@@ -1909,7 +1916,7 @@ bool __sched __rt_mutex_futex_unlock(struct rt_mutex *lock,
 	debug_rt_mutex_unlock(lock);
 
 	if (!rt_mutex_has_waiters(lock)) {
-		lock->owner = NULL;
+		WRITE_ONCE(lock->owner, NULL);
 		return false; /* done */
 	}
 
