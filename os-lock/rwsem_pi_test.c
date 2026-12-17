@@ -155,8 +155,14 @@ static bool blocked_on_sem(struct peer *p)
 	if (!wait_for_completion_timeout(&p->started, WAIT_TIME))
 		return false;
 	do {
-		bool blocked = READ_ONCE(p->task->state) == p->state;
+		/*
+		 * A waiter can be preempted after setting its state
+		 * but before propagating PI.
+		 */
+		bool blocked = smp_load_acquire(&p->task->state) == p->state;
 
+		/* As in try_to_wake_up(), check on_rq before on_cpu. */
+		blocked = blocked && !smp_load_acquire(&p->task->on_rq);
 #ifdef CONFIG_SMP
 		/* Pair with the peer's release of on_cpu at switch-out. */
 		blocked = blocked && !smp_load_acquire(&p->task->on_cpu);
