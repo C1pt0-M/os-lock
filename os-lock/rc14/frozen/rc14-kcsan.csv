@@ -1,0 +1,14 @@
+mode,boot,cpu,strict,operations,setup_watchpoints,data_races,assert_failures,no_capacity,report_races,races_unknown_origin,unencodable_accesses,encoding_false_positives,reports,tick_do_timer_cpu,nohz_idle,nohz_trigger,other
+normal,default,2,FAIL,762921,52957,39,0,5,0,1,0,0,13,0,0,0,13
+normal,default,4,FAIL,2348612,164335,168,0,6,0,0,0,0,40,9,0,0,31
+normal,default,8,FAIL,2063084,218521,181,0,38,0,0,0,0,50,13,0,0,37
+expanded,default,1,FAIL,0,12066,5,0,0,0,0,0,0,3,0,0,0,3
+expanded,default,2,FAIL,1338361,179356,219,0,0,0,2,0,0,62,0,0,0,62
+expanded,default,3,FAIL,1576338,192780,168,0,4,0,0,0,0,56,3,0,0,53
+expanded,default,4,FAIL,1879467,213314,192,0,11,0,0,0,0,73,11,0,0,62
+expanded,default,8,FAIL,2622065,398010,313,0,224,0,4,0,0,87,15,1,2,69
+standard,default,1,PASS,0,10099,0,0,0,0,0,0,0,0,0,0,0,0
+standard,default,2,FAIL,3330279,423124,2,0,0,0,1,0,0,1,0,0,1,0
+standard,default,3,FAIL,3625454,443670,8,0,0,0,0,0,0,0,0,0,0,0
+standard,default,4,FAIL,3974337,466838,16,0,79,0,1,0,0,5,4,1,0,0
+standard,default,8,FAIL,3681998,469280,28,0,824,0,2,0,0,8,5,1,1,1
