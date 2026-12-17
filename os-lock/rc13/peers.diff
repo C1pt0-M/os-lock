@@ -1,0 +1,27 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -474,11 +474,12 @@
+  * The owner has dropped its announcement. If no other writer has
+  * announced, allow more than one reader to finish within the same
+  * interval, provided the owner and readers could run concurrently.
+- * With a peer, extend only for the last reader. Never refill on progress.
++ * With peers, extend only for the last reader. Leave room for both
++ * the owner and that reader. Never refill the budget on progress.
+  * Neither loop authorizes entry. The caller still joins the last wake.
+  */
+ #define MR3_DRAIN_EXTRA 1536
+-#define MR3_DRAIN_PEERS 1
++#define MR3_DRAIN_RESERVED_CPUS 2
+ 
+ static void mr3_poll_drain(struct rwlock_mr3 *l, int prio, unsigned int cpus)
+ {
+@@ -503,7 +504,8 @@
+ 
+ 			cpus = num_online_cpus();
+ 			if (cpus <= MR3_SMALL_CPUS || pending >= cpus ||
+-			    peers > MR3_DRAIN_PEERS || (peers && pending > 1) ||
++			    peers > cpus - MR3_DRAIN_RESERVED_CPUS ||
++			    (peers && pending > 1) ||
+ 			    !single_task_running())
+ 				break;
+ 		}
