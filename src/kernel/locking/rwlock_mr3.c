@@ -15,9 +15,9 @@
 
 #define MR3_BITS 3
 #define MR3_BATCH 8
-/* Short baseline on a shared CPU, bounded extra work on an idle runqueue. */
+/* Keep speculative reads short. Spend the longer budget in queue. */
 #define MR3_READ_RETRIES 16
-#define MR3_SOLO_RETRIES 512
+#define MR3_DRAIN_RETRIES 512
 #define MR3_GRANT_LIMIT 8
 #define MR3_WRITE_RETRIES 256
 
@@ -202,11 +202,8 @@ static bool mr3_retry_read(struct rwlock_mr3 *l, struct mr3_guard *g)
 	/* Never extend a wait behind an announced writer. The bucket
 	 * admission check remains authoritative after each open sample.
 	 */
-	i = single_task_running() ? MR3_SOLO_RETRIES : MR3_READ_RETRIES;
-	for (; mr3_retry(l, i); i--) {
+	for (i = MR3_READ_RETRIES; mr3_retry(l, i); i--) {
 		if (atomic_read(&l->writers))
-			break;
-		if (i > MR3_READ_RETRIES && !(i & 15) && !single_task_running())
 			break;
 		if (!mr3_closed(l) && mr3_admit(l, g, false))
 			return true;
@@ -475,6 +472,8 @@ static int mr3_drain_slow(struct rwlock_mr3 *l, bool interruptible,
 {
 	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(changed);
 	unsigned long candidates = snapshot;
+	unsigned int left = !interruptible && num_online_cpus() > 1 ?
+			    MR3_DRAIN_RETRIES : 0;
 
 	while (candidates) {
 		int prio = READ_ONCE(current->prio);
@@ -482,6 +481,26 @@ static int mr3_drain_slow(struct rwlock_mr3 *l, bool interruptible,
 		if (!mr3_scan(l, prio, MR3_UPDATE, &candidates, &changed) ||
 		    mr3_empty(l, &changed))
 			break;
+
+		/*
+		 * Readers are already enrolled. A short drain can finish
+		 * without putting the writer to sleep. Never renew the
+		 * budget on a priority rescan. Only mr3_empty() can confirm
+		 * the final wake has finished using the stack queue.
+		 */
+		if (left && !rt_prio(prio) && single_task_running() &&
+		    atomic_read(&l->writers) + 1 < num_online_cpus()) {
+			while (left && READ_ONCE(l->pending)) {
+				if (need_resched() || READ_ONCE(current->prio) != prio ||
+				    (!(left & 31) && !single_task_running()))
+					break;
+				cpu_relax();
+				left--;
+			}
+			if (mr3_empty(l, &changed))
+				break;
+		}
+		left = 0;
 		if (mr3_wait(l, prio, interruptible, &changed)) {
 			mr3_scan(l, MAX_PRIO, MR3_CANCEL, &candidates,
 				 &changed);
@@ -538,7 +557,11 @@ static int mr3_write_acquire(struct rwlock_mr3 *l, bool interruptible)
 			return ret;
 		}
 	} else if (!mr3_retry_write(l)) {
-		rt_mutex_lock(&l->gate);
+		if (rt_prio(READ_ONCE(current->prio)))
+			rt_mutex_lock(&l->gate);
+		else
+			/* A NULL guard is a writer, never a batch follower. */
+			rt_mutex_mr_enter(&l->gate, NULL);
 	}
 	snapshot = mr3_close(l);
 	atomic_dec(&l->writers);

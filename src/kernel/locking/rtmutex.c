@@ -24,6 +24,7 @@
 #include "rtmutex_common.h"
 #ifdef CONFIG_RWLOCK_PI_MULTI
 #include <linux/rwlock_mr3.h>
+#include <linux/sched/stat.h>
 #endif
 
 /*
@@ -1366,18 +1367,45 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
 }
 
 #ifdef CONFIG_RWLOCK_PI_MULTI
-/* Only MR slow readers carry a guard. Both flags are under wait_lock. */
+/* Only MR slow readers carry a guard. Grants commit under wait_lock. */
+#define MR_GATE_RETRIES 8192
 struct mr_reader_waiter {
 	struct rt_mutex_waiter waiter;
 	struct mr3_guard *guard;
 	bool granted;
 };
 
-/* True means we own the gate. False means the leader registered us. */
+/*
+ * Poll only from the MR queue, outside wait_lock, with IRQs enabled.
+ * Both hints can be stale. The caller must recheck the grant and the
+ * actual queue head under wait_lock. No other waiter is inspected here.
+ * Each retry, including a miss at an owner change, spends one budget.
+ */
+static unsigned int mr_gate_poll(struct rt_mutex *lock,
+				 struct mr_reader_waiter *r, unsigned int left)
+{
+	while (left && !READ_ONCE(r->granted)) {
+		if (need_resched() || rt_prio(READ_ONCE(current->prio)) ||
+		    (!(left & 31) && !single_task_running()))
+			return 0;
+		cpu_relax();
+		left--;
+		if (!(left & 15) && !rt_mutex_owner(lock))
+			break;
+	}
+	return left;
+}
+
+/*
+ * NULL guard denotes a writer and cannot be granted as a reader.
+ * True means gate ownership. False means registration by a leader.
+ */
 bool __sched rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard)
 {
 	struct mr_reader_waiter r = { .guard = guard };
 	struct rt_mutex_waiter *w = &r.waiter;
+	struct rwlock_mr3 *l = container_of(lock, struct rwlock_mr3, gate);
+	unsigned int left = MR_GATE_RETRIES;
 	int ret;
 
 	might_sleep();
@@ -1402,11 +1430,29 @@ bool __sched rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard)
 			return true;
 		}
 		/* Chain walk may drop wait_lock. Publish the type only now. */
-		w->mr_reader = true;
+		w->mr_reader = guard != NULL;
 		while (!r.granted && !try_to_take_rt_mutex(lock, current, w)) {
-			raw_spin_unlock_irq(&lock->wait_lock);
-			debug_rt_mutex_print_deadlock(w);
-			schedule();
+			/*
+			 * Stay runnable while polling. A wake can be a no-op
+			 * here. Before sleeping we always set the sleep state
+			 * and retry under wait_lock, so no grant can be lost.
+			 *
+			 * Skip polling when announced writers plus the
+			 * holder could occupy all CPUs. The count is a
+			 * hint and has no role in granting the gate.
+			 */
+			if (left && single_task_running() &&
+			    !rt_prio(READ_ONCE(current->prio)) &&
+			    atomic_read(&l->writers) + 1 < num_online_cpus()) {
+				__set_current_state(TASK_RUNNING);
+				raw_spin_unlock_irq(&lock->wait_lock);
+				left = mr_gate_poll(lock, &r, left);
+			} else {
+				left = 0;
+				raw_spin_unlock_irq(&lock->wait_lock);
+				debug_rt_mutex_print_deadlock(w);
+				schedule();
+			}
 			raw_spin_lock_irq(&lock->wait_lock);
 			set_current_state(TASK_UNINTERRUPTIBLE);
 		}
@@ -1447,7 +1493,7 @@ unsigned int rt_mutex_mr_grant(struct rwlock_mr3 *l, unsigned int limit)
 		if (!mr3_register_peer(l, r->guard, w->task))
 			break;
 		unlink_rt_waiter(lock, w, true);
-		r->granted = true;
+		WRITE_ONCE(r->granted, true);
 		wake_q_add(&wake_q, w->task);
 		n++;
 	}
