@@ -1,0 +1,61 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -470,6 +470,39 @@
+ }
+ 
+ /*
++ * After close, pending can only fall once the first scan is complete.
++ * The current writer has dropped its announcement. Give the last reader
++ * one bounded interval to finish only if no other writer is announced.
++ * Neither loop authorizes entry. The caller still joins the last wake.
++ */
++#define MR3_LAST_DRAIN_EXTRA 1536
++
++static void mr3_poll_drain(struct rwlock_mr3 *l, int prio, unsigned int cpus)
++{
++	unsigned int left = mr3_drain_budget(cpus, READ_ONCE(l->pending));
++
++	while (left && READ_ONCE(l->pending)) {
++		if (need_resched() || READ_ONCE(current->prio) != prio ||
++		    (!(left & 31) && !single_task_running()))
++			return;
++		cpu_relax();
++		left--;
++	}
++
++	if (left || cpus <= MR3_SMALL_CPUS || READ_ONCE(l->pending) != 1)
++		return;
++	for (left = MR3_LAST_DRAIN_EXTRA; left && READ_ONCE(l->pending); left--) {
++		if (need_resched() || READ_ONCE(current->prio) != prio)
++			break;
++		if (!(left & 31) && (atomic_read(&l->writers) ||
++				     !single_task_running() ||
++				     num_online_cpus() <= MR3_SMALL_CPUS))
++			break;
++		cpu_relax();
++	}
++}
++
++/*
+  * One queue per drain, never published on an empty snapshot. A scan
+  * returning no match acquired every remaining bucket, so all previously
+  * enrolled guards have completed unenroll. Otherwise pair with the final
+@@ -497,17 +530,7 @@
+ 		 */
+ 		if (can_poll && !rt_prio(prio) && single_task_running() &&
+ 		    atomic_read(&l->writers) + 1 < num_online_cpus()) {
+-			unsigned int left;
+-
+-			left = mr3_drain_budget(num_online_cpus(),
+-						READ_ONCE(l->pending));
+-			while (left && READ_ONCE(l->pending)) {
+-				if (need_resched() || READ_ONCE(current->prio) != prio ||
+-				    (!(left & 31) && !single_task_running()))
+-					break;
+-				cpu_relax();
+-				left--;
+-			}
++			mr3_poll_drain(l, prio, num_online_cpus());
+ 			if (mr3_empty(l, &changed))
+ 				break;
+ 		}

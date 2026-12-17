@@ -1,22 +1,22 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Usage: test.sh RC3_TO_RC8_FAULT_OUTPUT NEW_OUTPUT
+# Usage: test.sh RC3_TO_RC8_OR_RC10_FAULT_OUTPUT NEW_OUTPUT
 set -euo pipefail
 export LC_ALL=C
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-[[ $# == 2 ]] || { echo 'Usage: test.sh RC3_TO_RC8_FAULT_OUTPUT NEW_OUTPUT' >&2; exit 2; }
+[[ $# == 2 ]] || { echo 'Usage: test.sh RC3_TO_RC8_OR_RC10_FAULT_OUTPUT NEW_OUTPUT' >&2; exit 2; }
 build=$(realpath -e -- "$1/build")
 out=$(realpath -m -- "$2")
 [[ $build$out != *[[:space:]]* && $out != "${here%/os-lock/rc3}/"* ]]
 version=$(<"$build/include/config/kernel.release")
-[[ $version == *-proj63-rc[345678]-fault ]]
+[[ $version == *-proj63-rc[345678]-fault || $version == *-proj63-rc10-fault ]]
 for flag in RWLOCK_PI_PAIRED_MR_TEST PROVE_LOCKING DEBUG_RT_MUTEXES DEBUG_ATOMIC_SLEEP KASAN_GENERIC; do
     grep -qx "CONFIG_${flag}=y" "$build/.config"
 done
 mkdir -- "$out"
 cp "$here/pressure.c" "$out/"
 cd "$out"
-if [[ $version == *-rc[45678]-fault ]]; then
+if [[ $version == *-rc[45678]-fault || $version == *-proj63-rc10-fault ]]; then
     patch -s --batch --fuzz=0 pressure.c <"$here/../rc4/parallel.diff"
 fi
 echo 'obj-m := pressure.o' >Makefile
@@ -43,7 +43,7 @@ kernel="$build/arch/x86/boot/bzImage"
 sha256sum "$kernel" "$build/.config" pressure.c pressure.ko test.gz >SHA256SUMS
 cpus=(1 4 8)
 if [[ $version == *-rc7-fault ]]; then cpus=(1 2 4 8); fi
-if [[ $version == *-rc8-fault ]]; then cpus=(1 2 3 4 8); fi
+if [[ $version == *-rc8-fault || $version == *-proj63-rc10-fault ]]; then cpus=(1 2 3 4 8); fi
 for n in "${cpus[@]}"; do
     echo "Testing $version on $n vCPU"
     log="pressure-$n.serial"
@@ -60,7 +60,7 @@ for n in "${cpus[@]}"; do
         exit 1
     fi
     diff -u <(seq -f 'PRESSURE,%g,PASS' 0 31) <(sed -n 's/^.*] \(PRESSURE,.*\)$/\1/p' "$log")
-    if [[ $version == *-rc[45678]-fault ]]; then
+    if [[ $version == *-rc[45678]-fault || $version == *-proj63-rc10-fault ]]; then
         grep -F 'RC4_PARALLEL banked=64 pending=65 first=49 last=49' "$log"
         diff -u <(seq -f 'PARALLEL,%g,PASS' 0 31) <(sed -n 's/^.*] \(PARALLEL,.*\)$/\1/p' "$log")
     fi
