@@ -1,0 +1,120 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -7,6 +7,7 @@
+ #include <linux/percpu.h>
+ #include <linux/rwlock_mr3.h>
+ #include <linux/sched/rt.h>
++#include <linux/sched/stat.h>
+ #include <linux/sched/task.h>
+ #include <linux/sched/debug.h>
+ #include "rtmutex_common.h"
+@@ -14,8 +15,10 @@
+ 
+ #define MR3_BITS 3
+ #define MR3_BATCH 8
+-/* Readers often wait together. Keep their speculative work short. */
++/* Short baseline on a shared CPU, bounded extra work on an idle runqueue. */
+ #define MR3_READ_RETRIES 16
++#define MR3_SOLO_RETRIES 512
++#define MR3_GRANT_LIMIT 8
+ #define MR3_WRITE_RETRIES 256
+ 
+ struct mr3_bucket {
+@@ -194,12 +197,18 @@
+ {
+ 	unsigned int i;
+ 
+-	if (!MR3_READ_RETRIES || num_online_cpus() < 2 ||
+-	    atomic_read(&l->writers) >= 2)
++	if (num_online_cpus() < 2 || atomic_read(&l->writers))
+ 		return false;
+-	for (i = MR3_READ_RETRIES; mr3_retry(l, i); i--) {
+-		if (!atomic_read(&l->writers) && !mr3_closed(l) &&
+-		    mr3_admit(l, g, false))
++	/* Never extend a wait behind an announced writer. The bucket
++	 * admission check remains authoritative after each open sample.
++	 */
++	i = single_task_running() ? MR3_SOLO_RETRIES : MR3_READ_RETRIES;
++	for (; mr3_retry(l, i); i--) {
++		if (atomic_read(&l->writers))
++			break;
++		if (i > MR3_READ_RETRIES && !(i & 15) && !single_task_running())
++			break;
++		if (!mr3_closed(l) && mr3_admit(l, g, false))
+ 			return true;
+ 		cpu_relax();
+ 	}
+@@ -225,7 +234,7 @@
+ 	}
+ 	mr3_admit(l, g, true);
+ 	if (!interruptible && !rt_prio(READ_ONCE(current->prio)))
+-		rt_mutex_mr_grant(l, 7);
++		rt_mutex_mr_grant(l, MR3_GRANT_LIMIT - 1);
+ 	rt_mutex_unlock(&l->gate);
+ 	return 0;
+ }
+@@ -495,8 +504,9 @@
+ 	    atomic_read(&l->writers) >= 2)
+ 		return false;
+ 	for (i = MR3_WRITE_RETRIES; mr3_retry(l, i); i--) {
+-		if (!atomic_read(&l->writers) && !rt_mutex_is_locked(&l->gate) &&
+-		    rt_mutex_trylock(&l->gate))
++		if (atomic_read(&l->writers) != 1)
++			break;
++		if (!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate))
+ 			return true;
+ 		cpu_relax();
+ 	}
+@@ -504,9 +514,10 @@
+ }
+ 
+ /*
+- * Only writers about to block need to announce. A direct gate winner
+- * closes exactly as a try-writer does. Readers that beat close are in
+- * its snapshot and must be drained. Never drop another writer's count.
++ * Announce before retry so fast readers see a contended writer even
++ * before it queues. Only the sole announced writer may retry. Drop
++ * exactly our reference after close or on interrupted gate acquisition.
++ * A racing reader that beat close is still covered by the snapshot.
+  */
+ static int mr3_write_acquire(struct rwlock_mr3 *l, bool interruptible)
+ {
+@@ -514,8 +525,7 @@
+ 	int ret;
+ 
+ 	mr_context();
+-	if (likely(!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate)) ||
+-	    (!interruptible && mr3_retry_write(l))) {
++	if (likely(!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate))) {
+ 		snapshot = mr3_close(l);
+ 		goto drain;
+ 	}
+@@ -527,7 +537,7 @@
+ 			atomic_dec(&l->writers);
+ 			return ret;
+ 		}
+-	} else {
++	} else if (!mr3_retry_write(l)) {
+ 		rt_mutex_lock(&l->gate);
+ 	}
+ 	snapshot = mr3_close(l);
+@@ -568,6 +578,18 @@
+ {
+ 	mr_context();
+ 	BUG_ON(rt_mutex_owner(&l->gate) != current);
+-	mr3_open(l, 0);
++
++	/*
++	 * Publish the completed write while we still own the gate. Grant
++	 * only the contiguous eligible reader prefix, with the same total
++	 * bound as a reader-led batch. A writer, RT or interruptible waiter
++	 * stops the grant. No grants on aborted drains or failed trylocks.
++	 * Followers observe registration via gate.wait_lock. A following
++	 * writer must acquire the gate and drain every published guard.
++	 */
++	atomic_long_set_release(&l->admission, 0);
++	if (!rt_prio(READ_ONCE(current->prio)))
++		rt_mutex_mr_grant(l, MR3_GRANT_LIMIT);
++	rt_mutex_unlock(&l->gate);
+ }
+ EXPORT_SYMBOL_GPL(mr3_write_unlock);
