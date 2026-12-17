@@ -471,11 +471,13 @@ static bool mr3_empty(struct rwlock_mr3 *l, wait_queue_head_t *q)
 
 /*
  * After close, pending can only fall once the first scan is complete.
- * The current writer has dropped its announcement. Give the last reader
- * one bounded interval to finish only if no other writer is announced.
+ * The gate owner has dropped its announcement. With just one peer
+ * waiting, putting the owner to sleep also stalls that peer. Allow
+ * the same bounded last-reader interval, but stop for a backlog.
  * Neither loop authorizes entry. The caller still joins the last wake.
  */
 #define MR3_LAST_DRAIN_EXTRA 1536
+#define MR3_DRAIN_PEERS 1
 
 static void mr3_poll_drain(struct rwlock_mr3 *l, int prio, unsigned int cpus)
 {
@@ -494,7 +496,7 @@ static void mr3_poll_drain(struct rwlock_mr3 *l, int prio, unsigned int cpus)
 	for (left = MR3_LAST_DRAIN_EXTRA; left && READ_ONCE(l->pending); left--) {
 		if (need_resched() || READ_ONCE(current->prio) != prio)
 			break;
-		if (!(left & 31) && (atomic_read(&l->writers) ||
+		if (!(left & 31) && (atomic_read(&l->writers) > MR3_DRAIN_PEERS ||
 				     !single_task_running() ||
 				     num_online_cpus() <= MR3_SMALL_CPUS))
 			break;
