@@ -1,0 +1,67 @@
+--- a/queue.c
++++ b/queue.c
+@@ -10,7 +10,7 @@
+ 
+ #define ROUNDS 10
+ 
+-enum scenario { CAP, BARRIER, DONATE, OVERTAKE, CANCEL, SCENARIOS };
++enum scenario { CAP, BARRIER, DONATE, OVERTAKE, CANCEL, TWO_WRITERS, SCENARIOS };
+ enum role { READER, WRITER, FIFO_WRITER, KILL_WRITER, KILL_READER };
+ static DEFINE_PAIRED_RWLOCK(lock);
+ static struct completion drop;
+@@ -48,8 +48,11 @@
+ 		else
+ 			write_lock(&lock);
+ 		if (!a->rc) {
++			int before = a == &actors[7] ? 6 : 3;
++
+ 			if (atomic_read(&live) ||
+-			    atomic_read(&reads) != (a->role == WRITER ? 3 : 0))
++			    atomic_read(&reads) != (a->role == WRITER ? before : 0) ||
++			    atomic_read(&writes) != (a == &actors[7]))
+ 				atomic_inc(&errors);
+ 			atomic_inc(&writes);
+ 			write_unlock(&lock);
+@@ -124,9 +127,10 @@
+ 
+ static int trial(enum scenario mode, int round)
+ {
+-	int i, line = 0, nr = mode == CAP ? 10 : mode == DONATE ? 8 : 7;
+-	int readers = nr - (mode != CAP && mode != DONATE);
+-	int writers = mode == BARRIER || mode == OVERTAKE;
++	bool two = mode == TWO_WRITERS;
++	int i, line = 0, nr = (two || mode == CAP) ? 10 : mode == DONATE ? 8 : 7;
++	int writers = two ? 2 : (mode == BARRIER || mode == OVERTAKE);
++	int readers = nr - writers - (mode == CANCEL);
+ 	bool held = true;
+ 
+ 	init_completion(&drop);
+@@ -138,7 +142,8 @@
+ 	for (i = 0; i < nr; i++) {
+ 		enum role role = READER;
+ 
+-		if (mode == BARRIER && i == 3)
++		/* RRR W RRR W RR. No reader may skip either writer. */
++		if (((mode == BARRIER || two) && i == 3) || (two && i == 7))
+ 			role = WRITER;
+ 		if (mode == OVERTAKE && i == 6)
+ 			role = FIFO_WRITER;
+@@ -154,13 +159,16 @@
+ 		UNTIL(completion_done(&actors[3].done));
+ 		CHECK(actors[3].rc == -EINTR);
+ 	}
++	if (two)
++		CHECK(atomic_read(&lock.backend.writers) == 2);
+ 	write_unlock(&lock);
+ 	held = false;
+-	if (mode == BARRIER) {
++	if (mode == BARRIER || two) {
+ 		UNTIL(mr3_closed(&lock.backend) && READ_ONCE(lock.backend.pending) == 3 &&
+ 		      atomic_read(&reads) == 3);
+ 		CHECK(!atomic_read(&writes));
+-		for (i = 4; i < 7; i++)
++		UNTIL(atomic_read(&lock.backend.writers) == (two ? 1 : 0));
++		for (i = 4; i < nr; i++)
+ 			CHECK(queued(i));
+ 	} else {
+ 		UNTIL(atomic_read(&reads) == readers);

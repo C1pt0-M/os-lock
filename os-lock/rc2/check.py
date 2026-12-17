@@ -32,7 +32,7 @@ def check(text, quick, duration=None):
     states = re.findall(r'^RC2_STATE,(.*)', text, re.M)
     require(len(states) == 1 and (duration or 'RC2_STATE,' in post), 'final lockdep state')
     version, *flags = states[0].split(',')
-    require(re.fullmatch(r'5\.10\.\d+-proj63-(?:rc2(?:-short|-debug)?|rc3(?:-fault|-debug)?|rc4(?:-fault|-perf)?)', version)
+    require(re.fullmatch(r'5\.10\.\d+-proj63-(?:rc2(?:-short|-debug)?|rc3(?:-fault|-debug)?|rc[45](?:-fault|-perf)?)', version)
             and 'Linux version ' + version + ' ' in text, 'version mismatch')
     debug = version.endswith(('-debug', '-fault'))
     require(flags == ['1' if debug else '0'] * 3 + ['8' if duration else '4'], 'debug configuration')
@@ -44,8 +44,11 @@ def check(text, quick, duration=None):
     def exact(tag, expected):
         require(rows(tag) == [list(map(str, row)) for row in expected], tag)
 
+    queues = [(10, 0), (6, 1), (8, 0), (6, 1), (6, 0)]
+    if '-rc5' in version:
+        queues.append((8, 2))
     exact('QUEUE', [(n, i, readers, writers) for n in range(10)
-                    for i, (readers, writers) in enumerate(((10, 0), (6, 1), (8, 0), (6, 1), (6, 0)))])
+                    for i, (readers, writers) in enumerate(queues)])
     require(lines.count('BOUND_PASS cpus=' + ('8' if duration else '4')) == 1, 'queue result')
     if duration:
         require('Hypervisor detected: KVM' in text and 'reboot: Power down' in text and
@@ -53,7 +56,7 @@ def check(text, quick, duration=None):
                 and re.findall(r'B3_RUN suite=(\d+) kind=(\d+)', text) == [('7', '2')], 'stress guest')
         exact('RLP_SUITE', [(7, 'PASS')])
         workers_ok(rows, duration)
-        print(version, 'PASS 8 vCPU, 50 queue cases, 9 stress cases x', duration, 'seconds')
+        print(version, f'PASS 8 vCPU, {10 * len(queues)} queue cases, 9 stress cases x', duration, 'seconds')
         return
     require(post.splitlines().count('DEMO_PASS,rc2-state') == 1, 'state module')
 
@@ -71,7 +74,7 @@ def check(text, quick, duration=None):
     if not quick:
         stress(rows)
     base['check'](pre + post, True, quick)
-    print(version, 'PASS paired matrix 27, queue 50, debug', int(debug))
+    print(version, f'PASS paired matrix 27, queue {10 * len(queues)}, debug', int(debug))
 
 
 def stress(rows):
