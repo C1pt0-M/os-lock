@@ -308,9 +308,11 @@ config RWLOCK_PI_PAIRED_MR
 	  task caches one reader record until task destruction. On memory
 	  pressure eight shared emergency records preserve donor links.
 	  Two task-private guards cover concurrent allocation failures
-	  beyond the pool. Deeper blocking reads serialize on a dedicated
-	  PI mutex per pair to use its guard. Keep a consistent lock order
-	  and do not depend on simultaneous admission of other readers.
+	  beyond the pool. Deeper reads can borrow from 64 additional
+	  records shared across all pairs. If none are available, readers
+	  serialize on a dedicated PI mutex per pair to use its guard.
+	  Keep a consistent lock order and do not depend on simultaneous
+	  admission of other readers.
 	  Try-read can fail without a record. Rebuild all modules.
 
 config RWLOCK_PI_PAIRED_MR_TEST

@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-[[ $# == 2 ]] || fail 'Usage: build-contest.sh core|mr|rc2|rc2-debug|rc2-short|rc3|rc3-debug|rc3-fault NEW_OUTPUT_DIR'
+[[ $# == 2 ]] || fail 'Usage: build-contest.sh core|mr|rc2|rc2-debug|rc2-short|rc3|rc3-debug|rc3-fault|rc4|rc4-fault|rc4-perf NEW_OUTPUT_DIR'
 out=$(realpath -m -- "$2")
 [[ $out != "$repo" && $out != "$repo/"* && "$repo$out" != *[[:space:]]* ]] ||
     fail 'Use a new directory outside the source tree. Paths must not contain whitespace.'
@@ -16,16 +16,17 @@ opts=()
 case $1 in
     core) ;;
     mr) profile=--contest-mr; version+=-mr; opts=(-e RWLOCK_PI_MULTI) ;;
-    rc2|rc2-debug|rc2-short|rc3|rc3-debug|rc3-fault)
+    rc2|rc2-debug|rc2-short|rc3|rc3-debug|rc3-fault|rc4|rc4-fault|rc4-perf)
         profile=--contest-rc2
         version=-proj63-$1
         opts=(-e RWLOCK_PI_MULTI -e RWLOCK_PI_PAIRED -e RWLOCK_PI_PAIRED_MR
               -d RWLOCK_PI_PAIRED_MR_TEST)
-        if [[ $1 == rc3-fault ]]; then
+        if [[ $1 == *-fault || $1 == rc4-perf ]]; then
             opts=(-e RWLOCK_PI_MULTI -e RWLOCK_PI_PAIRED -e RWLOCK_PI_PAIRED_MR
-                  -e RWLOCK_PI_PAIRED_MR_TEST -e KASAN -e KASAN_GENERIC -e KASAN_OUTLINE)
+                  -e RWLOCK_PI_PAIRED_MR_TEST)
+            if [[ $1 == *-fault ]]; then opts+=(-e KASAN -e KASAN_GENERIC -e KASAN_OUTLINE); fi
         fi
-        if [[ $1 == *-debug || $1 == rc3-fault ]]; then
+        if [[ $1 == *-debug || $1 == *-fault ]]; then
             opts+=(-e DEBUG_KERNEL -e PROVE_LOCKING -e DEBUG_RT_MUTEXES
                    -e DEBUG_ATOMIC_SLEEP -e DEBUG_LIST -e DEBUG_PREEMPT)
         fi ;;
@@ -54,9 +55,13 @@ if [[ $1 != core ]]; then
             patch --batch --fuzz=0 -p1 <"$lab/$delta"
             sha256sum "$lab/$delta" >>"$out/patches.sha256"
         done
-        if [[ $1 == rc3* ]]; then
+        if [[ $1 == rc3* || $1 == rc4* ]]; then
             patch --batch --fuzz=0 -p1 <os-lock/rc3/track.diff
             sha256sum os-lock/rc3/track.diff >>"$out/patches.sha256"
+        fi
+        if [[ $1 == rc4* ]]; then
+            patch --batch --fuzz=0 -p1 <os-lock/rc4/deep.diff
+            sha256sum os-lock/rc4/deep.diff >>"$out/patches.sha256"
         fi
     )
 fi
