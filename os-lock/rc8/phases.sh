@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-only
-# Usage: phases.sh RC8_FAULT_OUTPUT NEW_OUTPUT
+# Usage: phases.sh RC8_OR_RC10_FAULT_OUTPUT NEW_OUTPUT
 set -euo pipefail
 export LC_ALL=C
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-[[ $# == 2 ]] || { echo 'Usage: phases.sh RC8_FAULT_OUTPUT NEW_OUTPUT' >&2; exit 2; }
+[[ $# == 2 ]] || { echo 'Usage: phases.sh RC8_OR_RC10_FAULT_OUTPUT NEW_OUTPUT' >&2; exit 2; }
 build=$(realpath -e -- "$1/build")
 out=$(realpath -m -- "$2")
 [[ $build$out != *[[:space:]]* && $out != "${here%/os-lock/rc8}/"* ]]
 version=$(<"$build/include/config/kernel.release")
-[[ $version == *-proj63-rc8-fault ]]
+[[ $version == *-proj63-rc8-fault || $version == *-proj63-rc10-fault ]]
 for flag in RWLOCK_PI_PAIRED_MR_TEST PROVE_LOCKING DEBUG_RT_MUTEXES DEBUG_ATOMIC_SLEEP KASAN_GENERIC; do
     grep -qx "CONFIG_${flag}=y" "$build/.config"
 done
