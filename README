@@ -1,3 +1,16 @@
+proj63 | Linux 5.10.274 | RC14
+================================
+
+参赛默认入口为 RC14。请先阅读 OS_LOCK_README.md 中的依赖与验证范围。
+在 x86-64 Linux 仓库根目录执行，默认使用仓库外的构建目录。
+
+    ./os-lock/rc14/demo.sh          # 一键构建与快速演示
+    ./os-lock/rc14/demo.sh full     # 复用构建并运行完整功能回归
+    ./os-lock/rc14/demo.sh verify   # 离线核对冻结输入
+
+代码标签 proj63-rc14 固定到 a94530b30。交付分支另含演示入口与校验清单。
+历史版本 proj63-rc2 仅供对照。原 Linux 内核说明保留如下。
+
 Linux kernel
 ============
 

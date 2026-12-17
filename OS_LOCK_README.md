@@ -1,12 +1,60 @@
-# Linux 5.10.274 按锁优先级继承
+# proj63 · Linux 5.10.274 按锁优先级继承
 
-面向计算机系统能力大赛 OS 锁赛题：在 Linux stable `3a323bc22`（5.10.274）上，为内核 **Mutex、rwsem、rwlock** 提供按锁选用的优先级继承（PI）。首版内核与测试源码冻结于 `290d0b5b8`；`gitee-work` 上的 rwlock PI 正式交付见下文。`CONFIG_MUTEX_PI`、`CONFIG_RWSEM_PI`、`CONFIG_RWLOCK_PI` 独立、默认关闭；打开开关只提供能力，不替换现有锁。它不是 PREEMPT_RT，也不承诺硬实时或生产环境的最坏时延。
+**最终参赛版为 RC14。** 下方演示命令默认使用普通版 `rc14`。冻结代码为 `a94530b30`，附注标签 `proj63-rc14` 固定到该提交。交付分支在其上补充文档、演示脚本和校验数据。直接使用当前分支即可。若只检出标签，请使用下方的原始命令。
 
-## 比赛复现入口
+## 评委快速复现
 
-请先看 [RC1 构建、场景矩阵与验收](os-lock/CONTEST.md)。默认使用 core 三锁配置。快速验证包含 60 项场景检查，完整验收增加原生对照、混合负载、跨锁链和取消。多读者实时捐赠单独提供 mr 扩展。两套配置都可以在没有 KVM 的环境用 TCG 做功能验证。
+在 x86-64 Linux 仓库根目录运行。已验证环境为 Ubuntu 22.04、GCC 11.4、QEMU/KVM，演示使用 4 vCPU、2 GiB 客体内存，无需替换宿主内核。确保当前用户可读写 `/dev/kvm`，源码和输出路径均不含空白。Ubuntu 可按需安装依赖。
 
-可选的 [RC2 候选构建与真机验证](os-lock/rc2/README.md) 包含 B3 + MR 批量交接、固定重试对照及锁依赖调试版。RC1 入口保持不变。
+```bash
+sudo apt-get install build-essential bc bison flex libssl-dev libelf-dev libncurses-dev \
+  busybox-static qemu-system-x86 python3 cpio patch gzip xz-utils rsync kmod
+```
+
+**一键演示**会先校验输入，首次编译内核与测试模块，随后启动虚拟机。后续命令复用同一构建目录。运行器输出实际加速方式和串口日志路径。
+
+```bash
+./os-lock/rc14/demo.sh
+```
+
+| 目的 | 从仓库根目录执行 | 成功标志 |
+|---|---|---|
+| 离线核对源码输入和补丁清单 | `./os-lock/rc14/demo.sh verify` | `RC14 contest inputs verified` |
+| 仅构建或检查已有构建 | `JOBS=8 ./os-lock/rc14/demo.sh build` | `RC14 build` |
+| 快速演示 | `PI_ACCEL=kvm ./os-lock/rc14/demo.sh quick` | `PI QUICK PASS` |
+| 完整功能回归 | `PI_ACCEL=kvm ./os-lock/rc14/demo.sh full` | `PI DEMO PASS` |
+| 严格比对构建及冻结配置 | `./os-lock/rc14/demo.sh verify "$HOME/proj63-rc14-build"` | 退出码 0 |
+
+默认目录为 `$HOME/proj63-rc14-build`，可在模式名后传入仓库外的新路径，父目录需存在。旧目录校验失败时换新路径，不会自动删除文件。工具链可能影响生成配置，入口会提示差异，带目录的 `verify` 要求逐字节一致。未指定加速器时按 KVM 可用性自动选择，TCG 仅供尝试功能演示，可能超时。首次构建耗时取决于宿主，快速模式仅缩短客体测试。
+
+### 原始命令与标签复现
+
+以下命令在交付分支和冻结标签上通用。构建脚本在私有副本自动应用 16 份补丁，勿在仓库上手工叠加。保留的 `--contest-rc2` 是测试协议名，运行日志应显示 `5.10.274-proj63-rc14`。
+
+```bash
+set -e
+out=$(mktemp -d)
+JOBS=8 ./os-lock/build-contest.sh rc14 "$out/rc14"
+d="$out/rc14/demo"
+(cd "$d" && sha256sum -c SHA256SUMS)
+PI_ACCEL=kvm PI_QUICK=1 ./os-lock/run-pi-demo.sh --contest-rc2 --prebuilt "$d/bzImage" "$d/initramfs.cpio.gz"
+PI_ACCEL=kvm PI_QUICK=0 ./os-lock/run-pi-demo.sh --contest-rc2 --prebuilt "$d/bzImage" "$d/initramfs.cpio.gz"
+```
+
+[普通版完整配置](os-lock/rc14/frozen/rc14.config) · [KASAN 与锁调试配置](os-lock/rc14/frozen/rc14-fault.config) · [有序补丁](os-lock/rc14/frozen/series.sha256) · [应用后 29 个文件](os-lock/rc14/frozen/effective.sha256) · [冻结清单](os-lock/rc14/frozen/SHA256SUMS) · [双核取消专项](os-lock/rc14/cancel.md) · [故障注入和压力回归](os-lock/rc14/README.md)
+
+## 成果与验证边界
+
+- **三种锁与多读者 PI**。Mutex、rwsem、独立 `rwlock_pi_t` 按对象显式启用 PI，支持跨锁链传播和取消恢复。B3 配对接口的 MR 后端可向多名已登记读者传递优先级。基础 rwsem 和独立 PI 读写锁的匿名读者仍有排空限制。原生自旋锁保留原语义，睡眠接口不能用于 IRQ、BH、递归、升级或跨任务释放。
+- **读者记录分配失败**。共享应急记录耗尽后，配对 MR 的阻塞读可用任务内嵌、分组共享与锁内备用记录维持完整登记、提权和撤销。最深回退可能串行化，trylock 允许失败。故障注入针对读者登记分配，未模拟整机 OOM。
+- **性能与公平性**。提前通告写者，按队列批量交接读者，按在线核数、写者竞争与读者排空进度限制轮询。沿用 [RC13 性能数据](os-lock/rc13/README.md)，八核四写者与六写者交替复测的写全程 P99 相对 RC12 分别降低 6.74% 和 4.83%，各有四组上升、四组下降。单写者固定次数紧跟纯读时曾回退，长临界区也未必受益。未证明所有负载提速或严格无饥饿。
+- **稳定性**。[RC13 长测逐轮数据](os-lock/rc14/frozen/rc13-rounds.csv)来自普通版、KASAN 版两台八核 KVM 客体，各持续一小时以上。合计 868,892,966 次成功读写、2,240 轮登记分配故障注入，未见崩溃、卡死、KASAN 或锁依赖告警。RC14 沿用该轮询实现，未重跑小时级长测。
+- **RC14 专项**。RT-Mutex 的 owner 等待位和交接使用单次访问标记。增强 KCSAN 普通派生、调试派生的目标报告分别从 22、118 降至 0、0。修正阻塞采样后，双核普通版、KASAN 版和 KCSAN 版共 6,400 个取消功能用例通过，无隐藏重试。普通版与 KASAN 版四核完整回归通过。
+- **全内核严格 KCSAN 仍未通过**。见 [RC13 统计](os-lock/rc14/frozen/rc13-kcsan.csv)与 [RC14 统计](os-lock/rc14/frozen/rc14-kcsan.csv)。Linux 5.10 的 nohz、tick_do_timer_cpu 等路径仍有报告，双核取消复测还出现 hrtimer 路径读取当前优先级的未知来源报告，未确定写者。专项未复现不代表全内核无竞态。验证限于上述 x86-64 KVM 环境，未证明物理机、ARM64 或硬实时最坏时延。
+
+## 历史版本与设计演进
+
+[RC1 场景矩阵](os-lock/CONTEST.md)和 [RC2 对照构建](os-lock/rc2/README.md)保留用于历史对比。历史标签 `proj63-rc2` 保持不变。下方首版数据和其他架构演示均按各自版本解读。
 
 [RC3 内存不足时的优先级继承](os-lock/rc3/README.md) 覆盖配对 MR 共享应急记录耗尽后的读者提权、跨锁传递和撤销，附故障注入复现方法。
 
@@ -32,13 +80,8 @@
 
 ## 架构与代码地图
 
-```text
-  RT-Mutex PI tag + 05098346e slow-path acquire fix
-                 |                       |
-                 |                  shared rwbase_pi
-                 |                     /        \
-             mutex PI              rwsem PI    rwlock_pi_t
-```
+三锁共用 RT-Mutex PI 标签及慢路径获取修复。rwsem 与独立 PI 读写锁在此基础上共享 `rwbase_pi`。
+
 
 Mutex 直连 RT-Mutex；rwsem 和 rwlock 共享读者计数、写者 gate、DRAIN 等待与唤醒机制，不把 Mutex 硬套进读写锁路径。`05098346e` 修复 RT-Mutex 慢获取成功路径的 acquire 排序，既有 PI-futex 也走该底座。
 
@@ -56,7 +99,7 @@ PI rwsem 支持成对使用 `down_read_non_owner()` 和 `up_read_non_owner()`。
 
 上述大小限于普通 x86-64 验收配置，不外推到 Lockdep 等调试配置。
 
-## `gitee-work` 的 rwlock PI 正式交付
+## 基础 rwlock PI 的历史验证
 
 原生 `rwlock_t` 布局和语义不变；普通 x86-64 配置中为 **8 B**，独立的 `rwlock_pi_t` 为 **40 B**。`CONFIG_RWLOCK_PI` 默认关闭。开启时，等待 RT-Mutex Gate 的任务可以向实际 Gate 持有者捐赠优先级；写者进入 `DRAIN` 后虽仍持 Gate，却**不会向匿名活跃读者捐赠优先级**。加锁接口不可中断。
 
@@ -97,7 +140,7 @@ PI rwsem 支持成对使用 `down_read_non_owner()` 和 `up_read_non_owner()`。
 | `experiment/rwsem-pi-proxy-fast-design` · `bf6813dc6` | 设计分支的 `os-lock/dplus-lkmm/` 含 **15 项**模型，记录槽复用为何需要配对 acquire 以及 5.10 慢获取缺陷；不是生产实现或完整运行期验证。 |
 | `experiment/rwsem-pi-multi-reader` · `c7fad0659` | 路线 C 的有界多目标 PI 离线验证，`os-lock/pi-model/report.md` 记录 **8,488 个结构状态**。结果受模型边界约束，不是内核实现；与 Stage 3 的 rwlock 选型同名但不是同一方案。 |
 
-## 快速构建与 QEMU 复现
+## 历史三锁基线构建（不含 RC14 增量）
 
 依赖见 [基线指南](OS_LOCK_BASELINE.md)，需要 `busybox-static`、可读写的 `/dev/kvm`，路径不要有空白。不需要更换宿主内核或用 sudo 启动。建议在源码目录外新建构建目录：
 
