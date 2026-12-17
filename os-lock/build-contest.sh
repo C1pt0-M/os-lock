@@ -5,7 +5,7 @@ set -euo pipefail
 export LC_ALL=C
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
 fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
-[[ $# == 2 ]] || fail 'Usage: build-contest.sh core|mr|rc2|rc2-debug|rc2-short|rc3|rc3-debug|rc3-fault|rc4|rc4-fault|rc4-perf|rc5|rc5-fault|rc5-perf|rc6|rc6-fault|rc6-perf NEW_OUTPUT_DIR'
+[[ $# == 2 ]] || fail 'Usage: build-contest.sh core|mr|rc2|rc2-debug|rc2-short|rc3|rc3-debug|rc3-fault|rc4|rc4-fault|rc4-perf|rc5|rc5-fault|rc5-perf|rc6|rc6-fault|rc6-perf|rc7|rc7-fault|rc7-perf NEW_OUTPUT_DIR'
 out=$(realpath -m -- "$2")
 [[ $out != "$repo" && $out != "$repo/"* && "$repo$out" != *[[:space:]]* ]] ||
     fail 'Use a new directory outside the source tree. Paths must not contain whitespace.'
@@ -16,7 +16,7 @@ opts=()
 case $1 in
     core) ;;
     mr) profile=--contest-mr; version+=-mr; opts=(-e RWLOCK_PI_MULTI) ;;
-    rc2|rc2-debug|rc2-short|rc3|rc3-debug|rc3-fault|rc4|rc4-fault|rc4-perf|rc5|rc5-fault|rc5-perf|rc6|rc6-fault|rc6-perf)
+    rc2|rc2-debug|rc2-short|rc3|rc3-debug|rc3-fault|rc4|rc4-fault|rc4-perf|rc5|rc5-fault|rc5-perf|rc6|rc6-fault|rc6-perf|rc7|rc7-fault|rc7-perf)
         profile=--contest-rc2
         version=-proj63-$1
         opts=(-e RWLOCK_PI_MULTI -e RWLOCK_PI_PAIRED -e RWLOCK_PI_PAIRED_MR
@@ -55,21 +55,25 @@ if [[ $1 != core ]]; then
             patch --batch --fuzz=0 -p1 <"$lab/$delta"
             sha256sum "$lab/$delta" >>"$out/patches.sha256"
         done
-        if [[ $1 == rc[3456]* ]]; then
+        if [[ $1 == rc[34567]* ]]; then
             patch --batch --fuzz=0 -p1 <os-lock/rc3/track.diff
             sha256sum os-lock/rc3/track.diff >>"$out/patches.sha256"
         fi
-        if [[ $1 == rc[456]* ]]; then
+        if [[ $1 == rc[4567]* ]]; then
             patch --batch --fuzz=0 -p1 <os-lock/rc4/deep.diff
             sha256sum os-lock/rc4/deep.diff >>"$out/patches.sha256"
         fi
-        if [[ $1 == rc[56]* ]]; then
+        if [[ $1 == rc[567]* ]]; then
             patch --batch --fuzz=0 -p1 <os-lock/rc5/handoff.diff
             sha256sum os-lock/rc5/handoff.diff >>"$out/patches.sha256"
         fi
-        if [[ $1 == rc6* ]]; then
+        if [[ $1 == rc[67]* ]]; then
             patch --batch --fuzz=0 -p1 <os-lock/rc6/progress.diff
             sha256sum os-lock/rc6/progress.diff >>"$out/patches.sha256"
+        fi
+        if [[ $1 == rc7* ]]; then
+            patch --batch --fuzz=0 -p1 <os-lock/rc7/budget.diff
+            sha256sum os-lock/rc7/budget.diff >>"$out/patches.sha256"
         fi
     )
 fi
