@@ -1,0 +1,41 @@
+#!/bin/busybox sh
+# SPDX-License-Identifier: GPL-2.0-only
+set -eu
+export PATH=/bin
+/bin/busybox --install -s /bin
+trap 'rc=$?; echo GUEST_EXIT=$rc; poweroff -f' EXIT
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+test "$(cat /sys/devices/system/cpu/online)" = 0-1
+echo "CANCEL_TEST cpus=2 rounds=$ROUNDS kcsan=$SAN" >/dev/kmsg
+if [ "$SAN" = 1 ]; then
+    mount -t debugfs debugfs /sys/kernel/debug
+    stats=/sys/kernel/debug/kcsan
+    echo on >"$stats"
+    grep -qx 'enabled: 1' "$stats"
+fi
+failed=0
+for suite in 9 8; do
+    i=0
+    while [ "$i" -lt "$ROUNDS" ]; do
+        echo "CANCEL_BEGIN,$suite,$i" >/dev/kmsg
+        if insmod /paired.ko suite="$suite" kind=2; then
+            rmmod paired
+        else
+            failed=$((failed+1))
+        fi
+        echo "CANCEL_END,$suite,$i" >/dev/kmsg
+        i=$((i+1))
+    done
+done
+insmod /state.ko
+rmmod state
+test -z "$(cat /proc/modules)"
+if [ "$SAN" = 1 ]; then
+    grep -qx 'enabled: 1' "$stats"
+    echo off >"$stats"
+    sleep 1
+    cat "$stats"
+fi
+echo "CANCEL_DONE errors=$failed" >/dev/kmsg
+test "$failed" = 0

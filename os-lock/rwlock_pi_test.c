@@ -195,8 +195,14 @@ static bool wait_blocked_state(struct task_struct *task, long state)
 {
 	unsigned long until = jiffies + 2 * HZ;
 	do {
-		bool blocked = READ_ONCE(task->state) == state;
+		/*
+		 * A waiter can be preempted after setting its state
+		 * but before propagating PI.
+		 */
+		bool blocked = smp_load_acquire(&task->state) == state;
 
+		/* As in try_to_wake_up(), check on_rq before on_cpu. */
+		blocked = blocked && !smp_load_acquire(&task->on_rq);
 #ifdef CONFIG_SMP
 		/* Pair with the peer's release of on_cpu at switch-out. */
 		blocked = blocked && !smp_load_acquire(&task->on_cpu);

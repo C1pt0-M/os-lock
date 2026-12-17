@@ -362,9 +362,13 @@ static int check_cross_cpu(int cpu, int remote, int round, bool pi)
 	if (wait_for_completion_timeout(&s.started, HZ)) {
 		deadline = jiffies + HZ;
 		do {
-			/* on_cpu is cleared with release semantics at switch-out. */
-			if (READ_ONCE(waiter->state) == TASK_UNINTERRUPTIBLE &&
-			    !smp_load_acquire(&waiter->on_cpu)) {
+			/* Observe state, dequeue and switch-out in that order. */
+			bool asleep = smp_load_acquire(&waiter->state) == TASK_UNINTERRUPTIBLE;
+
+			/* A preempted waiter can be off CPU but still queued. */
+			asleep = asleep && !smp_load_acquire(&waiter->on_rq);
+			/* Pair with the peer's release at switch-out. */
+			if (asleep && !smp_load_acquire(&waiter->on_cpu)) {
 				blocked = !completion_done(&s.acquired);
 				break;
 			}
