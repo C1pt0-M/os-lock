@@ -1368,13 +1368,23 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
 
 #ifdef CONFIG_RWLOCK_PI_MULTI
 /* Only MR slow readers carry a guard. Grants commit under wait_lock. */
-#define MR_GATE_RETRIES 8192
-#define MR_GATE_SHORT_RETRIES 1024
 struct mr_reader_waiter {
 	struct rt_mutex_waiter waiter;
 	struct mr3_guard *guard;
 	bool granted;
 };
+
+/* These samples need not agree. They only shorten a bounded wait. */
+static unsigned int mr_gate_limit(struct rwlock_mr3 *l, bool reader)
+{
+	unsigned int cpus = num_online_cpus();
+	unsigned int writers = atomic_read(&l->writers);
+	unsigned int pending = 0;
+
+	if (reader && mr3_adaptive(cpus))
+		pending = READ_ONCE(l->pending);
+	return mr3_gate_budget(cpus, reader, writers, pending);
+}
 
 /*
  * Poll only from the MR queue, outside wait_lock, with IRQs enabled.
@@ -1382,17 +1392,24 @@ struct mr_reader_waiter {
  * actual queue head under wait_lock. No other waiter is inspected here.
  * Each retry, including a miss at an owner change, spends one budget.
  */
-static unsigned int mr_gate_poll(struct rt_mutex *lock,
+static unsigned int mr_gate_poll(struct rwlock_mr3 *l,
 				 struct mr_reader_waiter *r, unsigned int left)
 {
+	bool adaptive = mr3_adaptive(num_online_cpus());
+
 	while (left && !READ_ONCE(r->granted)) {
 		if (need_resched() || rt_prio(READ_ONCE(current->prio)) ||
 		    (!(left & 31) && !single_task_running()))
 			return 0;
 		cpu_relax();
 		left--;
-		if (!(left & 15) && !rt_mutex_owner(lock))
+		if (!(left & 15) && !rt_mutex_owner(&l->gate))
 			break;
+		if (adaptive && !(left & 63) && left) {
+			unsigned int cap = mr_gate_limit(l, r->guard != NULL);
+
+			left = mr3_gate_cap(left, cap);
+		}
 	}
 	return left;
 }
@@ -1406,7 +1423,7 @@ bool __sched rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard)
 	struct mr_reader_waiter r = { .guard = guard };
 	struct rt_mutex_waiter *w = &r.waiter;
 	struct rwlock_mr3 *l = container_of(lock, struct rwlock_mr3, gate);
-	unsigned int left = MR_GATE_RETRIES;
+	unsigned int left = MR3_GATE_RETRIES;
 	int ret;
 
 	might_sleep();
@@ -1432,12 +1449,6 @@ bool __sched rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard)
 		}
 		/* Chain walk may drop wait_lock. Publish the type only now. */
 		w->mr_reader = guard != NULL;
-		/*
-		 * Let queued readers sleep for the batch wake on small
-		 * systems. Only writers retain a short handoff budget.
-		 */
-		if (num_online_cpus() <= MR3_SMALL_CPUS)
-			left = guard ? 0 : MR_GATE_SHORT_RETRIES;
 		while (!r.granted && !try_to_take_rt_mutex(lock, current, w)) {
 			/*
 			 * Stay runnable while polling. A wake can be a no-op
@@ -1448,12 +1459,16 @@ bool __sched rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard)
 			 * holder could occupy all CPUs. The count is a
 			 * hint and has no role in granting the gate.
 			 */
+			if (left) {
+				unsigned int cap = mr_gate_limit(l, guard != NULL);
+
+				left = mr3_gate_cap(left, cap);
+			}
 			if (left && single_task_running() &&
-			    !rt_prio(READ_ONCE(current->prio)) &&
-			    atomic_read(&l->writers) + 1 < num_online_cpus()) {
+			    !rt_prio(READ_ONCE(current->prio))) {
 				__set_current_state(TASK_RUNNING);
 				raw_spin_unlock_irq(&lock->wait_lock);
-				left = mr_gate_poll(lock, &r, left);
+				left = mr_gate_poll(l, &r, left);
 			} else {
 				left = 0;
 				raw_spin_unlock_irq(&lock->wait_lock);

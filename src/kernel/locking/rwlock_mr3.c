@@ -18,8 +18,6 @@
 /* Before enqueue a reader can still join an open read phase. */
 #define MR3_READ_RETRIES 16
 #define MR3_SOLO_RETRIES 128
-#define MR3_SHORT_DRAIN_RETRIES 128
-#define MR3_DRAIN_RETRIES 512
 #define MR3_GRANT_LIMIT 8
 #define MR3_WRITE_RETRIES 256
 
@@ -204,9 +202,12 @@ static bool mr3_retry_read(struct rwlock_mr3 *l, struct mr3_guard *g)
 		return false;
 	/* Never extend a wait behind an announced writer. The bucket
 	 * admission check remains authoritative after each open sample.
+	 * During drain, join the PI queue sooner for the batch wake.
 	 */
-	i = cpus <= MR3_SMALL_CPUS && single_task_running() ?
-	    MR3_SOLO_RETRIES : MR3_READ_RETRIES;
+	i = MR3_READ_RETRIES;
+	if (cpus <= MR3_SMALL_CPUS && single_task_running() &&
+	    (cpus == 2 || !READ_ONCE(l->pending)))
+		i = MR3_SOLO_RETRIES;
 	for (; mr3_retry(l, i); i--) {
 		if (i > MR3_READ_RETRIES && !(i & 15) && !single_task_running())
 			break;
@@ -479,12 +480,7 @@ static int mr3_drain_slow(struct rwlock_mr3 *l, bool interruptible,
 {
 	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(changed);
 	unsigned long candidates = snapshot;
-	unsigned int cpus = num_online_cpus();
-	unsigned int left = 0;
-
-	if (!interruptible && cpus > 1)
-		left = cpus <= MR3_SMALL_CPUS ? MR3_SHORT_DRAIN_RETRIES :
-					       MR3_DRAIN_RETRIES;
+	bool can_poll = !interruptible;
 
 	while (candidates) {
 		int prio = READ_ONCE(current->prio);
@@ -499,8 +495,12 @@ static int mr3_drain_slow(struct rwlock_mr3 *l, bool interruptible,
 		 * budget on a priority rescan. Only mr3_empty() can confirm
 		 * the final wake has finished using the stack queue.
 		 */
-		if (left && !rt_prio(prio) && single_task_running() &&
+		if (can_poll && !rt_prio(prio) && single_task_running() &&
 		    atomic_read(&l->writers) + 1 < num_online_cpus()) {
+			unsigned int left;
+
+			left = mr3_drain_budget(num_online_cpus(),
+						READ_ONCE(l->pending));
 			while (left && READ_ONCE(l->pending)) {
 				if (need_resched() || READ_ONCE(current->prio) != prio ||
 				    (!(left & 31) && !single_task_running()))
@@ -511,7 +511,7 @@ static int mr3_drain_slow(struct rwlock_mr3 *l, bool interruptible,
 			if (mr3_empty(l, &changed))
 				break;
 		}
-		left = 0;
+		can_poll = false;
 		if (mr3_wait(l, prio, interruptible, &changed)) {
 			mr3_scan(l, MAX_PRIO, MR3_CANCEL, &candidates,
 				 &changed);

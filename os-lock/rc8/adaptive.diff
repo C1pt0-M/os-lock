@@ -1,0 +1,229 @@
+--- a/kernel/locking/rwlock_mr3.c
++++ b/kernel/locking/rwlock_mr3.c
+@@ -18,8 +18,6 @@
+ /* Before enqueue a reader can still join an open read phase. */
+ #define MR3_READ_RETRIES 16
+ #define MR3_SOLO_RETRIES 128
+-#define MR3_SHORT_DRAIN_RETRIES 128
+-#define MR3_DRAIN_RETRIES 512
+ #define MR3_GRANT_LIMIT 8
+ #define MR3_WRITE_RETRIES 256
+ 
+@@ -204,9 +202,12 @@
+ 		return false;
+ 	/* Never extend a wait behind an announced writer. The bucket
+ 	 * admission check remains authoritative after each open sample.
++	 * During drain, join the PI queue sooner for the batch wake.
+ 	 */
+-	i = cpus <= MR3_SMALL_CPUS && single_task_running() ?
+-	    MR3_SOLO_RETRIES : MR3_READ_RETRIES;
++	i = MR3_READ_RETRIES;
++	if (cpus <= MR3_SMALL_CPUS && single_task_running() &&
++	    (cpus == 2 || !READ_ONCE(l->pending)))
++		i = MR3_SOLO_RETRIES;
+ 	for (; mr3_retry(l, i); i--) {
+ 		if (i > MR3_READ_RETRIES && !(i & 15) && !single_task_running())
+ 			break;
+@@ -479,12 +480,7 @@
+ {
+ 	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(changed);
+ 	unsigned long candidates = snapshot;
+-	unsigned int cpus = num_online_cpus();
+-	unsigned int left = 0;
+-
+-	if (!interruptible && cpus > 1)
+-		left = cpus <= MR3_SMALL_CPUS ? MR3_SHORT_DRAIN_RETRIES :
+-					       MR3_DRAIN_RETRIES;
++	bool can_poll = !interruptible;
+ 
+ 	while (candidates) {
+ 		int prio = READ_ONCE(current->prio);
+@@ -499,8 +495,12 @@
+ 		 * budget on a priority rescan. Only mr3_empty() can confirm
+ 		 * the final wake has finished using the stack queue.
+ 		 */
+-		if (left && !rt_prio(prio) && single_task_running() &&
++		if (can_poll && !rt_prio(prio) && single_task_running() &&
+ 		    atomic_read(&l->writers) + 1 < num_online_cpus()) {
++			unsigned int left;
++
++			left = mr3_drain_budget(num_online_cpus(),
++						READ_ONCE(l->pending));
+ 			while (left && READ_ONCE(l->pending)) {
+ 				if (need_resched() || READ_ONCE(current->prio) != prio ||
+ 				    (!(left & 31) && !single_task_running()))
+@@ -511,7 +511,7 @@
+ 			if (mr3_empty(l, &changed))
+ 				break;
+ 		}
+-		left = 0;
++		can_poll = false;
+ 		if (mr3_wait(l, prio, interruptible, &changed)) {
+ 			mr3_scan(l, MAX_PRIO, MR3_CANCEL, &candidates,
+ 				 &changed);
+--- a/kernel/locking/rtmutex.c
++++ b/kernel/locking/rtmutex.c
+@@ -1368,31 +1368,48 @@
+ 
+ #ifdef CONFIG_RWLOCK_PI_MULTI
+ /* Only MR slow readers carry a guard. Grants commit under wait_lock. */
+-#define MR_GATE_RETRIES 8192
+-#define MR_GATE_SHORT_RETRIES 1024
+ struct mr_reader_waiter {
+ 	struct rt_mutex_waiter waiter;
+ 	struct mr3_guard *guard;
+ 	bool granted;
+ };
+ 
++/* These samples need not agree. They only shorten a bounded wait. */
++static unsigned int mr_gate_limit(struct rwlock_mr3 *l, bool reader)
++{
++	unsigned int cpus = num_online_cpus();
++	unsigned int writers = atomic_read(&l->writers);
++	unsigned int pending = 0;
++
++	if (reader && mr3_adaptive(cpus))
++		pending = READ_ONCE(l->pending);
++	return mr3_gate_budget(cpus, reader, writers, pending);
++}
++
+ /*
+  * Poll only from the MR queue, outside wait_lock, with IRQs enabled.
+  * Both hints can be stale. The caller must recheck the grant and the
+  * actual queue head under wait_lock. No other waiter is inspected here.
+  * Each retry, including a miss at an owner change, spends one budget.
+  */
+-static unsigned int mr_gate_poll(struct rt_mutex *lock,
++static unsigned int mr_gate_poll(struct rwlock_mr3 *l,
+ 				 struct mr_reader_waiter *r, unsigned int left)
+ {
++	bool adaptive = mr3_adaptive(num_online_cpus());
++
+ 	while (left && !READ_ONCE(r->granted)) {
+ 		if (need_resched() || rt_prio(READ_ONCE(current->prio)) ||
+ 		    (!(left & 31) && !single_task_running()))
+ 			return 0;
+ 		cpu_relax();
+ 		left--;
+-		if (!(left & 15) && !rt_mutex_owner(lock))
++		if (!(left & 15) && !rt_mutex_owner(&l->gate))
+ 			break;
++		if (adaptive && !(left & 63) && left) {
++			unsigned int cap = mr_gate_limit(l, r->guard != NULL);
++
++			left = mr3_gate_cap(left, cap);
++		}
+ 	}
+ 	return left;
+ }
+@@ -1406,7 +1423,7 @@
+ 	struct mr_reader_waiter r = { .guard = guard };
+ 	struct rt_mutex_waiter *w = &r.waiter;
+ 	struct rwlock_mr3 *l = container_of(lock, struct rwlock_mr3, gate);
+-	unsigned int left = MR_GATE_RETRIES;
++	unsigned int left = MR3_GATE_RETRIES;
+ 	int ret;
+ 
+ 	might_sleep();
+@@ -1432,12 +1449,6 @@
+ 		}
+ 		/* Chain walk may drop wait_lock. Publish the type only now. */
+ 		w->mr_reader = guard != NULL;
+-		/*
+-		 * Let queued readers sleep for the batch wake on small
+-		 * systems. Only writers retain a short handoff budget.
+-		 */
+-		if (num_online_cpus() <= MR3_SMALL_CPUS)
+-			left = guard ? 0 : MR_GATE_SHORT_RETRIES;
+ 		while (!r.granted && !try_to_take_rt_mutex(lock, current, w)) {
+ 			/*
+ 			 * Stay runnable while polling. A wake can be a no-op
+@@ -1448,12 +1459,16 @@
+ 			 * holder could occupy all CPUs. The count is a
+ 			 * hint and has no role in granting the gate.
+ 			 */
++			if (left) {
++				unsigned int cap = mr_gate_limit(l, guard != NULL);
++
++				left = mr3_gate_cap(left, cap);
++			}
+ 			if (left && single_task_running() &&
+-			    !rt_prio(READ_ONCE(current->prio)) &&
+-			    atomic_read(&l->writers) + 1 < num_online_cpus()) {
++			    !rt_prio(READ_ONCE(current->prio))) {
+ 				__set_current_state(TASK_RUNNING);
+ 				raw_spin_unlock_irq(&lock->wait_lock);
+-				left = mr_gate_poll(lock, &r, left);
++				left = mr_gate_poll(l, &r, left);
+ 			} else {
+ 				left = 0;
+ 				raw_spin_unlock_irq(&lock->wait_lock);
+--- a/kernel/locking/rtmutex_common.h
++++ b/kernel/locking/rtmutex_common.h
+@@ -42,12 +42,11 @@
+ };
+ 
+ #ifdef CONFIG_RWLOCK_PI_MULTI
++#include "rwlock_mr3_poll.h"
++
+ struct mr3_guard;
+ struct rwlock_mr3;
+ 
+-/* Online CPU count selects a polling budget, never admission. */
+-#define MR3_SMALL_CPUS 4
+-
+ bool rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard);
+ unsigned int rt_mutex_mr_grant(struct rwlock_mr3 *l, unsigned int limit);
+ bool mr3_register_peer(struct rwlock_mr3 *l, struct mr3_guard *guard,
+--- /dev/null
++++ b/kernel/locking/rwlock_mr3_poll.h
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _KERNEL_LOCKING_MR3_POLL_H
++#define _KERNEL_LOCKING_MR3_POLL_H
++
++/* Transient counts are tuning hints only. Never use them for admission. */
++#define MR3_SMALL_CPUS 4
++#define MR3_GATE_RETRIES 8192
++#define MR3_WRITER_RETRIES 1024
++#define MR3_READER_RETRIES 4096
++#define MR3_LAST_RETRIES 1024
++#define MR3_BUSY_RETRIES 128
++
++static inline bool mr3_adaptive(unsigned int cpus)
++{
++	return cpus > 2 && cpus <= MR3_SMALL_CPUS;
++}
++
++static inline unsigned int mr3_gate_budget(unsigned int cpus, bool reader,
++					    unsigned int writers,
++					    unsigned int pending)
++{
++	/* Reserve room for the owner. A queued writer counts itself. */
++	if (cpus <= 2 || writers >= cpus - 1)
++		return 0;
++	if (cpus > MR3_SMALL_CPUS)
++		return MR3_GATE_RETRIES;
++	if (!reader)
++		return writers > 1 ? MR3_BUSY_RETRIES : MR3_WRITER_RETRIES;
++	if (writers || pending > 1)
++		return MR3_BUSY_RETRIES;
++	return pending ? MR3_LAST_RETRIES : MR3_READER_RETRIES;
++}
++
++/* Once shortened, an in-flight poll never borrows a fresh budget. */
++static inline unsigned int mr3_gate_cap(unsigned int left, unsigned int budget)
++{
++	return left < budget ? left : budget;
++}
++
++static inline unsigned int mr3_drain_budget(unsigned int cpus,
++					     unsigned int pending)
++{
++	if (cpus < 2)
++		return 0;
++	if (cpus > MR3_SMALL_CPUS)
++		return 512;
++	return mr3_adaptive(cpus) && pending == 1 ? 512 : 128;
++}
++#endif
