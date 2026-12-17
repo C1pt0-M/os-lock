@@ -11,7 +11,7 @@ static struct task { int prio; } task;
 static unsigned int steps, event_at, online, checks;
 static bool other, resched;
 
-enum event { NONE, EMPTY, ONE_LEFT, LOCAL, WRITER, PRIO, RESCHED, OFFLINE };
+enum event { NONE, EMPTY, ONE_LEFT, LOCAL, WRITER, BACKLOG, PRIO, RESCHED, OFFLINE };
 static enum event event;
 
 static void change(void)
@@ -21,6 +21,7 @@ static void change(void)
 	case ONE_LEFT: lock.pending = 1; break;
 	case LOCAL: other = true; break;
 	case WRITER: lock.writers = 1; break;
+	case BACKLOG: lock.writers = 2; break;
 	case PRIO: task.prio = 49; break;
 	case RESCHED: resched = true; break;
 	case OFFLINE: online = 4; break;
@@ -47,7 +48,7 @@ static void check(unsigned int cpus, unsigned int pending,
 		  enum event what, unsigned int when, unsigned int expected)
 {
 	lock.pending = pending;
-	lock.writers = 0;
+	lock.writers = what == BACKLOG;
 	task.prio = 120;
 	online = cpus;
 	other = resched = false;
@@ -79,7 +80,12 @@ int main(void)
 		check(8, 1, PRIO, i, i);
 		check(8, 1, RESCHED, i, i);
 		check(8, 1, LOCAL, i, next);
+#ifdef MR3_DRAIN_PEERS
+		check(8, 1, WRITER, i, 2048);
+		check(8, 1, BACKLOG, i, next < 512 ? 512 : next);
+#else
 		check(8, 1, WRITER, i, next < 512 ? 512 : next);
+#endif
 		check(8, 1, OFFLINE, i, next < 512 ? 512 : next);
 		check(8, 2, ONE_LEFT, i, i <= 512 ? 2048 : 512);
 	}
