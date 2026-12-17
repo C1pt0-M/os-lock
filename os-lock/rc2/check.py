@@ -32,7 +32,7 @@ def check(text, quick, duration=None):
     states = re.findall(r'^RC2_STATE,(.*)', text, re.M)
     require(len(states) == 1 and (duration or 'RC2_STATE,' in post), 'final lockdep state')
     version, *flags = states[0].split(',')
-    require(re.fullmatch(r'5\.10\.\d+-proj63-(?:rc2(?:-short|-debug)?|rc3(?:-fault|-debug)?)', version)
+    require(re.fullmatch(r'5\.10\.\d+-proj63-(?:rc2(?:-short|-debug)?|rc3(?:-fault|-debug)?|rc4(?:-fault|-perf)?)', version)
             and 'Linux version ' + version + ' ' in text, 'version mismatch')
     debug = version.endswith(('-debug', '-fault'))
     require(flags == ['1' if debug else '0'] * 3 + ['8' if duration else '4'], 'debug configuration')

@@ -1,0 +1,119 @@
+--- a/kernel/locking/rwlock_paired_mr.h
++++ b/kernel/locking/rwlock_paired_mr.h
+@@ -17,8 +17,21 @@
+  * a failed blocking allocation and never put a borrowed node in a cache.
+  * The bit serializes reuse after full MR unlink, including cancellation.
+  */
+-static struct paired_reader pair_reserve[8] __aligned(64);
+-static unsigned long pair_reserve_map;
++/*
++ * Bank 0 is the original eight-entry reserve. Only tasks already using
++ * both private guards may borrow from banks 1..8. Keep a single array
++ * so the fast unlock can still identify all loans with one range test.
++ */
++#define PAIR_BANK_SIZE 8
++#define PAIR_DEEP_BANKS 8
++
++struct pair_bank {
++	unsigned long used;
++} ____cacheline_aligned_in_smp;
++
++static struct pair_bank pair_banks[1 + PAIR_DEEP_BANKS];
++static struct paired_reader
++	pair_reserve[PAIR_BANK_SIZE * (1 + PAIR_DEEP_BANKS)] __aligned(64);
+ 
+ static bool pair_borrowed(struct paired_reader *r)
+ {
+@@ -41,15 +54,46 @@
+ 	kfree(r);
+ }
+ 
+-static noinline struct paired_reader *pair_borrow(void)
++static struct paired_reader *pair_claim(unsigned int bank)
+ {
+-	unsigned int i;
++	unsigned long *used = &pair_banks[bank].used;
++	unsigned long candidates = ~READ_ONCE(*used) & GENMASK(PAIR_BANK_SIZE - 1, 0);
+ 
+ 	BUILD_BUG_ON(sizeof(struct paired_reader) != 64);
+-	BUILD_BUG_ON(ARRAY_SIZE(pair_reserve) > BITS_PER_LONG);
+-	for (i = 0; i < ARRAY_SIZE(pair_reserve); i++)
+-		if (!test_and_set_bit_lock(i, &pair_reserve_map))
+-			return &pair_reserve[i];
++	BUILD_BUG_ON(PAIR_BANK_SIZE > BITS_PER_LONG);
++	/* The snapshot is only a hint. Claim with acquire ordering and
++	 * try each candidate at most once, even during concurrent churn.
++	 */
++	while (candidates) {
++		unsigned int bit = __ffs(candidates);
++
++		if (!test_and_set_bit_lock(bit, used))
++			return &pair_reserve[bank * PAIR_BANK_SIZE + bit];
++		candidates &= candidates - 1;
++	}
++	return NULL;
++}
++
++static noinline struct paired_reader *pair_borrow(void)
++{
++	struct paired_reader *r = pair_claim(0);
++	unsigned int i, start;
++
++	if (r)
++		return r;
++	for (i = 0; i < ARRAY_SIZE(current->paired_spill); i++)
++		if (!current->paired_spill[i].owner)
++			return NULL;
++
++	/* CPU is a placement hint only. Return to the original bank by
++	 * address, including after migration or interrupted admission.
++	 */
++	start = raw_smp_processor_id() % PAIR_DEEP_BANKS;
++	for (i = 0; i < PAIR_DEEP_BANKS; i++) {
++		r = pair_claim(1 + (start + i) % PAIR_DEEP_BANKS);
++		if (r)
++			return r;
++	}
+ 	return NULL;
+ }
+ 
+@@ -84,7 +128,10 @@
+ static void pair_put_reader(struct paired_reader *r)
+ {
+ 	if (unlikely(pair_borrowed(r))) {
+-		clear_bit_unlock(r - pair_reserve, &pair_reserve_map);
++		unsigned int index = r - pair_reserve;
++
++		clear_bit_unlock(index % PAIR_BANK_SIZE,
++				 &pair_banks[index / PAIR_BANK_SIZE].used);
+ 		return;
+ 	}
+ 	if (current->paired_readers) {
+@@ -97,8 +144,8 @@
+ }
+ 
+ /*
+- * No memory allocation or global wait here. A deep reader reserves the
+- * pair's own guard before MR admission. No writer or ordinary reader ever
++ * No memory allocation or global wait here. After all banks miss, a deep
++ * reader reserves the pair's own guard before MR admission. No writer or ordinary reader ever
+  * takes spill_lock. It is held across the read, never across a bucket lock
+  * acquisition in the reverse direction. The owner inherits via rt_mutex
+  * and the actual reader via MR, even when both queues are occupied.
+--- a/kernel/Kconfig.locks
++++ b/kernel/Kconfig.locks
+@@ -308,9 +308,11 @@
+ 	  task caches one reader record until task destruction. On memory
+ 	  pressure eight shared emergency records preserve donor links.
+ 	  Two task-private guards cover concurrent allocation failures
+-	  beyond the pool. Deeper blocking reads serialize on a dedicated
+-	  PI mutex per pair to use its guard. Keep a consistent lock order
+-	  and do not depend on simultaneous admission of other readers.
++	  beyond the pool. Deeper reads can borrow from 64 additional
++	  records shared across all pairs. If none are available, readers
++	  serialize on a dedicated PI mutex per pair to use its guard.
++	  Keep a consistent lock order and do not depend on simultaneous
++	  admission of other readers.
+ 	  Try-read can fail without a record. Rebuild all modules.
+ 
+ config RWLOCK_PI_PAIRED_MR_TEST

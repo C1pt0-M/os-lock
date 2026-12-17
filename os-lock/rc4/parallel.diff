@@ -1,0 +1,208 @@
+--- a/pressure.c
++++ b/pressure.c
+@@ -1,5 +1,5 @@
+ // SPDX-License-Identifier: GPL-2.0-only
+-/* Run only in an isolated RC3 fault-injection guest. */
++/* Run only in an isolated RC4 fault-injection guest. */
+ #include <linux/completion.h>
+ #include <linux/debug_locks.h>
+ #include <linux/delay.h>
+@@ -10,6 +10,8 @@
+ #include <linux/sched/task.h>
+ 
+ #define POOL 8
++#define BANKED 64
++static struct rwlock_pi_pair overflow[BANKED];
+ #define PEERS 16
+ #define ROUNDS 32
+ static struct rwlock_pi_pair reserve[POOL], extra;
+@@ -19,7 +21,7 @@
+ static DEFINE_RT_MUTEX(downstream);
+ static atomic_t errors;
+ 
+-enum role { SLOT1, SLOT2, EXPLICIT, LOAN, DEEP, CHAIN, WRITER };
++enum role { SLOT1, SLOT2, EXPLICIT, LOAN, DEEP, CHAIN, WRITER, BANK, BANK_SIGNAL, LAST };
+ 
+ struct worker {
+ 	struct task_struct *task;
+@@ -28,6 +30,7 @@
+ 	int ret;
+ };
+ 
++static struct worker parallel[BANKED + 1];
+ static struct worker peers[PEERS + 1], waiter, writer;
+ 
+ static bool clean(void)
+@@ -51,7 +54,8 @@
+ 	struct worker *w = data;
+ 	struct mr3_guard guard = {};
+ 	enum role role = w->role;
+-	bool deep = role == DEEP || role == CHAIN;
++	bool loan = role == BANK || role == BANK_SIGNAL;
++	bool deep = loan || role == DEEP || role == CHAIN || role == LAST;
+ 
+ 	allow_signal(SIGKILL);
+ 	if (role == WRITER || role == DEEP)
+@@ -68,7 +72,7 @@
+ 		forced_read(&second);
+ 	if (role == EXPLICIT) {
+ 		w->ret = paired_mr_read_guarded(&target, &guard);
+-	} else if (role == SLOT1 || role == SLOT2) {
++	} else if (role == SLOT1 || role == SLOT2 || role == BANK) {
+ 		forced_read(&target);
+ 		w->ret = 0;
+ 	} else {
+@@ -78,7 +82,8 @@
+ 	if (!w->ret) {
+ 		if ((role == SLOT1 && current->paired_spill[0].owner != current) ||
+ 		    (role == SLOT2 && current->paired_spill[1].owner != current) ||
+-		    (deep && current->paired_deep != 1) ||
++		    (loan && (!current->paired_readers || current->paired_deep)) ||
++		    (deep && !loan && current->paired_deep != 1) ||
+ 		    (role == LOAN && !current->paired_readers) ||
+ 		    (role == EXPLICIT &&
+ 		     (paired_mr_read_guarded(&target, &guard) != -EBUSY ||
+@@ -184,9 +189,89 @@
+ 	CHECK(test);                                    \
+ } while (0)
+ 
++/* All ordinary emergency records are occupied by the controller. */
++static bool parallel_donated(bool on)
++{
++	int i;
++
++	if (READ_ONCE(target.backend.pending) != (on ? BANKED + 1 : 0))
++		return false;
++	for (i = 0; i <= BANKED; i++)
++		if (!donated(parallel[i].task, on))
++			return false;
++	return true;
++}
++
++static int parallel_trial(int round)
++{
++	bool writing = false;
++	int i, line = 0;
++
++	write_lock(&target);
++	writing = true;
++	/* A cancelled bank loan must be available for all 64 readers. */
++	CHECK(start(&waiter, BANK_SIGNAL, 0));
++	UNTIL(blocked(waiter.task));
++	CHECK(!rt_mutex_is_locked(&target.spill_lock));
++	CHECK(cancel(&waiter));
++
++	/* Wait for every reader at the closed gate, then allow batch entry. */
++	for (i = 0; i < BANKED; i++)
++		CHECK(start(&parallel[i], BANK, i));
++	for (i = 0; i < BANKED; i++)
++		UNTIL(blocked(parallel[i].task));
++	CHECK(!rt_mutex_is_locked(&target.spill_lock));
++	write_unlock(&target);
++	writing = false;
++	for (i = 0; i < BANKED; i++)
++		CHECK(wait_for_completion_timeout(&parallel[i].ready, 5 * HZ));
++	CHECK(!atomic_read(&errors) && !rt_mutex_is_locked(&target.spill_lock));
++
++	/* The sixty-fifth reader can coexist on the original PI reserve. */
++	CHECK(start(&parallel[BANKED], LAST, 0));
++	CHECK(wait_for_completion_timeout(&parallel[BANKED].ready, 5 * HZ));
++	CHECK(target.spill_guard.owner == parallel[BANKED].task);
++	CHECK(paired_mr_read_release(&target) == -EPERM);
++	CHECK(start(&writer, WRITER, 2));
++	UNTIL(parallel_donated(true));
++	if (!round)
++		pr_info("RC4_PARALLEL banked=%d pending=%u first=%d last=%d\n",
++			BANKED, target.backend.pending, parallel[0].task->prio,
++			parallel[BANKED].task->prio);
++	CHECK(cancel(&writer));
++	CHECK(parallel_donated(false) && !mr3_closed(&target.backend));
++	CHECK(start(&writer, WRITER, 3));
++	UNTIL(parallel_donated(true));
++	for (i = 0; i < BANKED; i++) {
++		if (num_online_cpus() > 1)
++			CHECK(!set_cpus_allowed_ptr(parallel[i].task,
++				cpumask_of((i + 1) % num_online_cpus())));
++		join(&parallel[i]);
++		CHECK(!completion_done(&writer.done));
++	}
++	CHECK(target.backend.pending == 1);
++	join(&parallel[BANKED]);
++	CHECK(wait_for_completion_timeout(&writer.done, 5 * HZ) && !writer.ret);
++out:
++	if (writing)
++		write_unlock(&target);
++	for (i = 0; i <= BANKED; i++)
++		join(&parallel[i]);
++	join(&waiter);
++	join(&writer);
++	if (line || atomic_read(&errors) || target.backend.pending ||
++	    rt_mutex_is_locked(&target.spill_lock) || target.spill_guard.owner) {
++		pr_err("PARALLEL_FAIL round=%d line=%d errors=%d\n", round,
++		       line, atomic_read(&errors));
++		return -EINVAL;
++	}
++	pr_info("PARALLEL,%d,PASS\n", round);
++	return 0;
++}
++
+ static int trial(int round)
+ {
+-	int i, held = 0, line = 0;
++	int i, held = 0, taken = 0, line = 0;
+ 	bool writing = false, reading = false, fourth = false;
+ 	bool one = false, two = false, downstream_held = false;
+ 
+@@ -201,6 +286,19 @@
+ 	}
+ 	CHECK(!current->paired_fail_alloc);
+ 
++	CHECK(!parallel_trial(round));
++	forced_read(&first);
++	one = true;
++	forced_read(&second);
++	two = true;
++	CHECK(current->paired_spill[0].owner == current &&
++	      current->paired_spill[1].owner == current);
++	/* Hold every bank loan across the original RC3 exhaustion tests. */
++	while (taken < BANKED) {
++		forced_read(&overflow[taken++]);
++		CHECK(!current->paired_deep);
++	}
++
+ 	/* Interrupt a reader after reserving the per-lock guard. */
+ 	write_lock(&target);
+ 	writing = true;
+@@ -211,12 +309,6 @@
+ 	write_unlock(&target);
+ 	writing = false;
+ 
+-	forced_read(&first);
+-	one = true;
+-	forced_read(&second);
+-	two = true;
+-	CHECK(current->paired_spill[0].owner == current &&
+-	      current->paired_spill[1].owner == current);
+ 	forced_read(&target);
+ 	reading = true;
+ 	forced_read(&extra);
+@@ -321,6 +413,10 @@
+ 		read_unlock(&extra);
+ 	if (reading)
+ 		read_unlock(&target);
++	while (taken) {
++		taken--;
++		read_unlock(&overflow[taken]);
++	}
+ 	if (two)
+ 		read_unlock(&second);
+ 	if (one)
+@@ -351,6 +447,8 @@
+ 	pr_info("RC3_TEST cpus=%u pair=%zu task=%zu\n", num_online_cpus(),
+ 		sizeof(target), sizeof(*current));
+ 	rwlock_init_paired(&extra);
++	for (i = 0; i < BANKED; i++)
++		rwlock_init_paired(&overflow[i]);
+ 	for (i = 0; i < POOL; i++)
+ 		rwlock_init_paired(&reserve[i]);
+ 	for (i = 0; i < ROUNDS; i++)

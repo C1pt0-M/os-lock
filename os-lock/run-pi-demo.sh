@@ -122,7 +122,7 @@ if [[ -v build ]]; then
     fi
     if $rc2; then
         "$repo/os-lock/rc2/modules.sh" "$out/modules"
-        if grep -q -- '-proj63-rc3' "$build/include/config/kernel.release"; then
+        if grep -q -- '-proj63-rc[34]' "$build/include/config/kernel.release"; then
             patch -s --batch --fuzz=0 -d "$out/modules" -p1 <"$repo/os-lock/rc3/modules.diff"
             if grep -qx 'CONFIG_KASAN=y' "$build/.config"; then
                 # KASAN redzones push these module-init frames over 2 KiB.
