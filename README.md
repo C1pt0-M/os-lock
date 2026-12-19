@@ -21,9 +21,9 @@
 
 ## 文档与视频
 
-- 技术方案与实验数据：[docs/proj63_技术方案与成果总览.md](docs/proj63_技术方案与成果总览.md)
-- 图表：[docs/figures/](docs/figures/)
-- 工程复现细节：[docs/OS_LOCK_README.md](docs/OS_LOCK_README.md)
+- 设计文档：待上传至 [docs/](docs/)
+- 构建与验证说明：[docs/OS_LOCK_README.md](docs/OS_LOCK_README.md)
+- 原版基线说明：[docs/OS_LOCK_BASELINE.md](docs/OS_LOCK_BASELINE.md)
 - 解说视频（百度网盘）：
   - 链接：待补充
   - 提取码：待补充
@@ -38,7 +38,7 @@
 | `os-lock/` | 内核测试模块、分阶段演进补丁、KVM/ARM64 测试与校验脚本 |
 | `scripts/` | 校验脚本 `verify-repo.sh` 与构建演示脚本 `setup-and-demo.sh` |
 | `results/` | 8.69 亿次长测逐轮数据、KCSAN 统计、KVM 运行日志与原生基线对照 CSV |
-| `docs/` | 技术方案文档与实验图表 |
+| `docs/` | 设计报告与工程复现说明 |
 | `Dockerfile` | Ubuntu 22.04 编译与 QEMU/KVM 环境配置 |
 
 ## 编译与运行
@@ -85,5 +85,5 @@ make olddefconfig && make -j$(nproc) bzImage modules_prepare
 ## 开源协议与参考
 
 - 内核与测试模块源码基于 Linux `5.10.274`，遵循 **GPL-2.0-only** 协议（见 [LICENSE](LICENSE)）。
-- 本项目文档与图表遵循 **CC-BY-SA 4.0** 协议。
-- 优先级传递队列基于 Linux `5.10.274` 原生 `kernel/locking/rtmutex.c` 与 `Documentation/pi-futex.txt`，读写锁排空状态机参考了上游 `PREEMPT_RT` `rwbase_rt` 的设计思路；其余改动边界见 [docs/proj63_技术方案与成果总览.md](docs/proj63_技术方案与成果总览.md) 第三章。
+- 本项目文档遵循 **CC-BY-SA 4.0** 协议。
+- 优先级传递队列基于 Linux `5.10.274` 原生 `kernel/locking/rtmutex.c` 与 `Documentation/pi-futex.txt`，读写锁排空状态机参考了上游 `PREEMPT_RT` `rwbase_rt` 的设计思路。
