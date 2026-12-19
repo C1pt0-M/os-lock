@@ -1,0 +1,4435 @@
+diff --git a/include/linux/lock_pi_stats.h b/include/linux/lock_pi_stats.h
+new file mode 100644
+index 000000000..435ad163e
+--- /dev/null
++++ b/include/linux/lock_pi_stats.h
+@@ -0,0 +1,28 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_LOCK_PI_STATS_H
++#define _LINUX_LOCK_PI_STATS_H
++
++#include <linux/types.h>
++
++enum lock_pi_stat_id {
++	LOCK_PI_STAT_BOOST,
++	LOCK_PI_STAT_DEBOOST,
++	LOCK_PI_STAT_CHAIN_WALK,
++	LOCK_PI_STAT_CANCEL,
++	LOCK_PI_STAT_RW_DRAIN,
++	LOCK_PI_STAT_BOOST_C_ENQUEUE,
++	LOCK_PI_STAT_BOOST_C_REWEIGHT_UP,
++	LOCK_PI_STAT_BOOST_C_REWEIGHT_DOWN,
++	LOCK_PI_STAT_BOOST_C_SLOT_FULL,
++	LOCK_PI_STAT_NR
++};
++
++#ifdef CONFIG_LOCK_PI_STATS
++void lock_pi_stats_inc(enum lock_pi_stat_id id);
++void lock_pi_stats_record_chain_depth(unsigned int depth);
++#else
++static inline void lock_pi_stats_inc(enum lock_pi_stat_id id) { }
++static inline void lock_pi_stats_record_chain_depth(unsigned int depth) { }
++#endif
++
++#endif /* _LINUX_LOCK_PI_STATS_H */
+diff --git a/include/linux/mutex.h b/include/linux/mutex.h
+index bc20db59f..432333f42 100644
+--- a/include/linux/mutex.h
++++ b/include/linux/mutex.h
+@@ -20,6 +20,9 @@
+ #include <linux/osq_lock.h>
+ #include <linux/debug_locks.h>
+ #include <linux/cleanup.h>
++#ifdef CONFIG_MUTEX_PI
++#include <linux/rtmutex.h>
++#endif
+ 
+ struct ww_acquire_ctx;
+ 
+@@ -52,12 +55,21 @@ struct ww_acquire_ctx;
+  *   locks and tasks (and only those tasks)
+  */
+ struct mutex {
++#ifdef CONFIG_MUTEX_PI
++	union {
++		struct rt_mutex	pi_lock;
++		struct {
++#endif
+ 	atomic_long_t		owner;
+ 	spinlock_t		wait_lock;
+ #ifdef CONFIG_MUTEX_SPIN_ON_OWNER
+ 	struct optimistic_spin_queue osq; /* Spinner MCS lock */
+ #endif
+ 	struct list_head	wait_list;
++#ifdef CONFIG_MUTEX_PI
++		};
++	};
++#endif
+ #ifdef CONFIG_DEBUG_MUTEXES
+ 	void			*magic;
+ #endif
+@@ -143,6 +155,28 @@ do {									\
+ extern void __mutex_init(struct mutex *lock, const char *name,
+ 			 struct lock_class_key *key);
+ 
++#ifdef CONFIG_MUTEX_PI
++extern void __mutex_init_pi(struct mutex *lock, const char *name,
++			    struct lock_class_key *key);
++
++#define mutex_init_pi(mutex)						\
++do {									\
++	static struct lock_class_key __key;				\
++	__mutex_init_pi((mutex), #mutex, &__key);				\
++} while (0)
++
++#define DEFINE_MUTEX_PI(lockname)					\
++	struct mutex lockname = {					\
++		.pi_lock = __RT_MUTEX_INITIALIZER_TAG(lockname.pi_lock,	\
++						     RT_MUTEX_PI_TAG)	\
++		__DEBUG_MUTEX_INITIALIZER(lockname)			\
++		__DEP_MAP_MUTEX_INITIALIZER(lockname)			\
++	}
++#else
++#define mutex_init_pi(mutex)	mutex_init(mutex)
++#define DEFINE_MUTEX_PI(name)	DEFINE_MUTEX(name)
++#endif
++
+ /**
+  * mutex_is_locked - is the mutex locked
+  * @lock: the mutex to be queried
+diff --git a/include/linux/rtmutex.h b/include/linux/rtmutex.h
+index 6fd615a0e..3e1c081f3 100644
+--- a/include/linux/rtmutex.h
++++ b/include/linux/rtmutex.h
+@@ -27,10 +27,25 @@ extern int max_lock_depth; /* for sysctl */
+  *              caches top-waiter (leftmost node).
+  * @owner:	the mutex owner
+  */
++#define RT_MUTEX_HAS_WAITERS	1UL
++
++#if defined(CONFIG_MUTEX_PI) || defined(CONFIG_RWSEM_PI) || defined(CONFIG_RWLOCK_PI)
++/* Immutable for a published lock; does not mean the lock is held. */
++#define RT_MUTEX_PI_TAG		8UL
++#else
++#define RT_MUTEX_PI_TAG		0UL
++#endif
++
+ struct rt_mutex {
++#if RT_MUTEX_PI_TAG
++	/* Shares the owner word with the enclosing mutex or rwsem. */
++	struct task_struct	*owner;
++#endif
+ 	raw_spinlock_t		wait_lock;
+ 	struct rb_root_cached   waiters;
++#if !RT_MUTEX_PI_TAG
+ 	struct task_struct	*owner;
++#endif
+ #ifdef CONFIG_DEBUG_RT_MUTEXES
+ 	int			save_state;
+ 	const char		*name, *file;
+@@ -82,13 +97,16 @@ do { \
+ #define __DEP_MAP_RT_MUTEX_INITIALIZER(mutexname)
+ #endif
+ 
+-#define __RT_MUTEX_INITIALIZER(mutexname) \
++#define __RT_MUTEX_INITIALIZER_TAG(mutexname, tag) \
+ 	{ .wait_lock = __RAW_SPIN_LOCK_UNLOCKED(mutexname.wait_lock) \
+ 	, .waiters = RB_ROOT_CACHED \
+-	, .owner = NULL \
++	, .owner = (struct task_struct *)(tag) \
+ 	__DEBUG_RT_MUTEX_INITIALIZER(mutexname) \
+ 	__DEP_MAP_RT_MUTEX_INITIALIZER(mutexname)}
+ 
++#define __RT_MUTEX_INITIALIZER(mutexname) \
++	__RT_MUTEX_INITIALIZER_TAG(mutexname, 0)
++
+ #define DEFINE_RT_MUTEX(mutexname) \
+ 	struct rt_mutex mutexname = __RT_MUTEX_INITIALIZER(mutexname)
+ 
+@@ -100,7 +118,7 @@ do { \
+  */
+ static inline int rt_mutex_is_locked(struct rt_mutex *lock)
+ {
+-	return lock->owner != NULL;
++	return ((unsigned long)READ_ONCE(lock->owner) & ~RT_MUTEX_PI_TAG) != 0;
+ }
+ 
+ extern void __rt_mutex_init(struct rt_mutex *lock, const char *name, struct lock_class_key *key);
+diff --git a/include/linux/rwlock.h b/include/linux/rwlock.h
+index 3dcd617e6..07142bc2d 100644
+--- a/include/linux/rwlock.h
++++ b/include/linux/rwlock.h
+@@ -64,23 +64,102 @@ do {								\
+  * regardless of whether CONFIG_SMP or CONFIG_PREEMPT are set. The various
+  * methods are defined as nops in the case they are not required.
+  */
+-#define read_trylock(lock)	__cond_lock(lock, _raw_read_trylock(lock))
+-#define write_trylock(lock)	__cond_lock(lock, _raw_write_trylock(lock))
++/*
++ * An explicit spin-only declaration is the proof used by the compiler.
++ * A plain rwlock_t pointer can also name a pair front. Never infer a
++ * native lock from its address, alignment or __builtin_object_size().
++ */
++struct rwlock_pi_pair;
++typedef struct {
++	rwlock_t base;
++} rwlock_native_t;
++
++#define DEFINE_NATIVE_RWLOCK(x) \
++	rwlock_native_t x = { .base = __RW_LOCK_UNLOCKED(x.base) }
++#define rwlock_init_native(p) rwlock_init(&(p)->base)
++
++#define __rw_is_native(l) __same_type((l), rwlock_native_t *)
++#define __rw_is_pair(l) __same_type((l), struct rwlock_pi_pair *)
++/* Both wrapper types start with rwlock_t. Evaluate l exactly once. */
++#define __rw_base(l) __builtin_choose_expr(__rw_is_native(l) || \
++		__rw_is_pair(l), (rwlock_t *)(l), (l))
++
++#ifdef CONFIG_RWLOCK_PI_PAIRED
++/*
++ * A live x86 qrwlock has wlocked == 0 or 0xff, even with waiters.
++ * Treat every other value as untrusted until the address check succeeds.
++ * Pairs are 16-byte aligned. Low nibble 0101 is two bits away from both
++ * native encodings. The cookie is compared as an integer, never followed.
++ */
++#define RWLOCK_PAIR_COOKIE(l) ((unsigned long)(l) + 5UL)
++
++static __always_inline bool rwlock_needs_validation(const rwlock_t *lock)
++{
++	u8 state = READ_ONCE(lock->raw_lock.wlocked);
++
++	return (u8)(state + 1) > 1;
++}
++
++/* Only call on a non-native candidate. No backend access here. */
++static __always_inline bool rwlock_pair_valid(const rwlock_t *lock)
++{
++	return !((unsigned long)lock & 15) &&
++	       READ_ONCE(lock->paired.cookie) == RWLOCK_PAIR_COOKIE(lock);
++}
++
++void paired_read_lock(rwlock_t *lock) __acquires(lock);
++void paired_write_lock(rwlock_t *lock) __acquires(lock);
++int paired_read_trylock(rwlock_t *lock);
++int paired_write_trylock(rwlock_t *lock);
++void paired_read_unlock(rwlock_t *lock) __releases(lock);
++void paired_write_unlock(rwlock_t *lock) __releases(lock);
++
++/* Keep the original wrappers for debug instrumentation and lockbreak. */
++#if defined(CONFIG_DEBUG_SPINLOCK) || defined(CONFIG_DEBUG_LOCK_ALLOC) || \
++	defined(CONFIG_GENERIC_LOCKBREAK) || defined(CONFIG_LOCK_STAT)
++#define __rw_plain(op, l) _raw_##op(l)
++#else
++#define __rw_plain(op, l) __raw_##op(l)
++#endif
++
++/* Known pairs still validate their entire cookie in paired_*(). */
++#define __rw_select(l, op) ({						\
++	rwlock_t *__rw_obj = __rw_base(l);				\
++	if (__rw_is_native(l) && IS_ENABLED(CONFIG_DEBUG_SPINLOCK))	\
++		BUG_ON(rwlock_needs_validation(__rw_obj));		\
++	__rw_is_pair(l) || (!__rw_is_native(l) &&			\
++		unlikely(rwlock_needs_validation(__rw_obj))) ?		\
++		paired_##op(__rw_obj) : __rw_plain(op, __rw_obj);	\
++})
++#define __rw_native(l) ({						\
++	rwlock_t *__native_obj = __rw_base(l);				\
++	BUILD_BUG_ON(__rw_is_pair(l));					\
++	if (!__rw_is_native(l) || IS_ENABLED(CONFIG_DEBUG_SPINLOCK))	\
++		BUG_ON(rwlock_needs_validation(__native_obj));		\
++	__native_obj;							\
++})
++#else
++#define __rw_select(l, op) _raw_##op(__rw_base(l))
++#define __rw_native(l) __builtin_choose_expr(__rw_is_native(l), (rwlock_t *)(l), (l))
++#endif
++
++#define read_trylock(lock)	__cond_lock(lock, __rw_select(lock, read_trylock))
++#define write_trylock(lock)	__cond_lock(lock, __rw_select(lock, write_trylock))
+ 
+-#define write_lock(lock)	_raw_write_lock(lock)
+-#define read_lock(lock)		_raw_read_lock(lock)
++#define write_lock(lock)	__rw_select(lock, write_lock)
++#define read_lock(lock)		__rw_select(lock, read_lock)
+ 
+ #if defined(CONFIG_SMP) || defined(CONFIG_DEBUG_SPINLOCK)
+ 
+ #define read_lock_irqsave(lock, flags)			\
+ 	do {						\
+ 		typecheck(unsigned long, flags);	\
+-		flags = _raw_read_lock_irqsave(lock);	\
++		flags = _raw_read_lock_irqsave(__rw_native(lock));	\
+ 	} while (0)
+ #define write_lock_irqsave(lock, flags)			\
+ 	do {						\
+ 		typecheck(unsigned long, flags);	\
+-		flags = _raw_write_lock_irqsave(lock);	\
++		flags = _raw_write_lock_irqsave(__rw_native(lock));	\
+ 	} while (0)
+ 
+ #else
+@@ -88,43 +167,43 @@ do {								\
+ #define read_lock_irqsave(lock, flags)			\
+ 	do {						\
+ 		typecheck(unsigned long, flags);	\
+-		_raw_read_lock_irqsave(lock, flags);	\
++		_raw_read_lock_irqsave(__rw_native(lock), flags);	\
+ 	} while (0)
+ #define write_lock_irqsave(lock, flags)			\
+ 	do {						\
+ 		typecheck(unsigned long, flags);	\
+-		_raw_write_lock_irqsave(lock, flags);	\
++		_raw_write_lock_irqsave(__rw_native(lock), flags);	\
+ 	} while (0)
+ 
+ #endif
+ 
+-#define read_lock_irq(lock)		_raw_read_lock_irq(lock)
+-#define read_lock_bh(lock)		_raw_read_lock_bh(lock)
+-#define write_lock_irq(lock)		_raw_write_lock_irq(lock)
+-#define write_lock_bh(lock)		_raw_write_lock_bh(lock)
+-#define read_unlock(lock)		_raw_read_unlock(lock)
+-#define write_unlock(lock)		_raw_write_unlock(lock)
+-#define read_unlock_irq(lock)		_raw_read_unlock_irq(lock)
+-#define write_unlock_irq(lock)		_raw_write_unlock_irq(lock)
++#define read_lock_irq(lock)		_raw_read_lock_irq(__rw_native(lock))
++#define read_lock_bh(lock)		_raw_read_lock_bh(__rw_native(lock))
++#define write_lock_irq(lock)		_raw_write_lock_irq(__rw_native(lock))
++#define write_lock_bh(lock)		_raw_write_lock_bh(__rw_native(lock))
++#define read_unlock(lock)		__rw_select(lock, read_unlock)
++#define write_unlock(lock)		__rw_select(lock, write_unlock)
++#define read_unlock_irq(lock)		_raw_read_unlock_irq(__rw_native(lock))
++#define write_unlock_irq(lock)		_raw_write_unlock_irq(__rw_native(lock))
+ 
+ #define read_unlock_irqrestore(lock, flags)			\
+ 	do {							\
+ 		typecheck(unsigned long, flags);		\
+-		_raw_read_unlock_irqrestore(lock, flags);	\
++		_raw_read_unlock_irqrestore(__rw_native(lock), flags);	\
+ 	} while (0)
+-#define read_unlock_bh(lock)		_raw_read_unlock_bh(lock)
++#define read_unlock_bh(lock)		_raw_read_unlock_bh(__rw_native(lock))
+ 
+ #define write_unlock_irqrestore(lock, flags)		\
+ 	do {						\
+ 		typecheck(unsigned long, flags);	\
+-		_raw_write_unlock_irqrestore(lock, flags);	\
++		_raw_write_unlock_irqrestore(__rw_native(lock), flags);	\
+ 	} while (0)
+-#define write_unlock_bh(lock)		_raw_write_unlock_bh(lock)
++#define write_unlock_bh(lock)		_raw_write_unlock_bh(__rw_native(lock))
+ 
+ #define write_trylock_irqsave(lock, flags) \
+ ({ \
+ 	local_irq_save(flags); \
+-	write_trylock(lock) ? \
++	__cond_lock(lock, _raw_write_trylock(__rw_native(lock))) ? \
+ 	1 : ({ local_irq_restore(flags); 0; }); \
+ })
+ 
+diff --git a/include/linux/rwlock_mr3.h b/include/linux/rwlock_mr3.h
+new file mode 100644
+index 000000000..6bf4c2b54
+--- /dev/null
++++ b/include/linux/rwlock_mr3.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_RWLOCK_MR3_H
++#define _LINUX_RWLOCK_MR3_H
++#include <linux/sched.h>
++#include <linux/rtmutex.h>
++#include <linux/wait.h>
++#ifdef CONFIG_RWLOCK_PI_MULTI
++struct mr3_bucket;
++
++struct rwlock_mr3 {
++	struct rt_mutex gate;
++	unsigned int pending;
++	atomic_t writers;	/* blocking writers not yet closed or cancelled */
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	u16 visits;	/* bucket visits in most recent gate-owned writer attempt */
++#endif
++	atomic_long_t admission;
++};
++
++#define MR3_CLOSED BIT(BITS_PER_LONG - 1)
++#define MR3_SLOTS (BITS_PER_LONG - 1)
++
++static inline bool mr3_closed(struct rwlock_mr3 *l)
++{
++	return atomic_long_read(&l->admission) & MR3_CLOSED;
++}
++
++void mr3_init(struct rwlock_mr3 *l);
++void mr3_read_lock(struct rwlock_mr3 *l, struct mr3_guard *g);
++int mr3_read_trylock(struct rwlock_mr3 *l, struct mr3_guard *g);
++int mr3_read_lock_interruptible(struct rwlock_mr3 *l, struct mr3_guard *g);
++void mr3_read_unlock(struct rwlock_mr3 *l, struct mr3_guard *g);
++void mr3_write_lock(struct rwlock_mr3 *l);
++int mr3_write_lock_interruptible(struct rwlock_mr3 *l);
++int mr3_write_trylock(struct rwlock_mr3 *l);
++void mr3_write_unlock(struct rwlock_mr3 *l);
++unsigned int mr3_registry_bytes(void);
++#endif
++#endif
+diff --git a/include/linux/rwlock_pi.h b/include/linux/rwlock_pi.h
+new file mode 100644
+index 000000000..ef30068c9
+--- /dev/null
++++ b/include/linux/rwlock_pi.h
+@@ -0,0 +1,120 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LINUX_RWLOCK_PI_H
++#define _LINUX_RWLOCK_PI_H
++
++#include <linux/spinlock.h>
++
++#ifdef CONFIG_RWLOCK_PI
++#include <linux/rtmutex.h>
++
++/* Task context only. No recursive readers, upgrades or CPU pinning. */
++typedef struct {
++	atomic_t readers;
++	struct rt_mutex gate;
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	struct lockdep_map dep_map;
++#endif
++} rwlock_pi_t;
++
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++#define __RWLOCK_PI_MAP(lockname) \
++	.dep_map = { .name = #lockname, .wait_type_inner = LD_WAIT_SLEEP },
++#else
++#define __RWLOCK_PI_MAP(lockname)
++#endif
++
++#define __RWLOCK_PI_UNLOCKED(lockname) { \
++	.readers = ATOMIC_INIT(-2147483647 - 1), \
++	.gate = __RT_MUTEX_INITIALIZER_TAG(lockname.gate, RT_MUTEX_PI_TAG), \
++	__RWLOCK_PI_MAP(lockname) \
++}
++#define DEFINE_RWLOCK_PI(name) rwlock_pi_t name = __RWLOCK_PI_UNLOCKED(name)
++
++void __rwlock_init_pi(rwlock_pi_t *lock, const char *name,
++		      struct lock_class_key *key);
++#define rwlock_init_pi(lock) do { \
++	static struct lock_class_key __key; \
++	__rwlock_init_pi((lock), #lock, &__key); \
++} while (0)
++
++void pi_read_lock(rwlock_pi_t *lock);
++void pi_write_lock(rwlock_pi_t *lock);
++int pi_read_trylock(rwlock_pi_t *lock);
++int pi_write_trylock(rwlock_pi_t *lock);
++void pi_read_unlock(rwlock_pi_t *lock);
++void pi_write_unlock(rwlock_pi_t *lock);
++#else
++typedef rwlock_t rwlock_pi_t;
++#define __RWLOCK_PI_UNLOCKED(name) __RW_LOCK_UNLOCKED(name)
++#define DEFINE_RWLOCK_PI(name) DEFINE_RWLOCK(name)
++#define rwlock_init_pi(lock) rwlock_init(lock)
++#define pi_read_lock(lock) read_lock(lock)
++#define pi_write_lock(lock) write_lock(lock)
++#define pi_read_trylock(lock) read_trylock(lock)
++#define pi_write_trylock(lock) write_trylock(lock)
++#define pi_read_unlock(lock) read_unlock(lock)
++#define pi_write_unlock(lock) write_unlock(lock)
++#endif
++
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++#include <linux/rwlock_mr3.h>
++#endif
++
++/*
++ * Initialize before publication. Never copy a live pair or its front,
++ * switch its mode, or reclaim it while any caller can reach it.
++ * With dispatch disabled the front has native spin semantics.
++ */
++struct rwlock_pi_pair {
++	rwlock_t front;
++#ifdef CONFIG_RWLOCK_PI_PAIRED
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++	struct rwlock_mr3 backend;
++	/* Only contended by readers exhausting every other source. */
++	struct rt_mutex spill_lock;
++	struct mr3_guard spill_guard;
++#else
++	rwlock_pi_t backend;
++#endif
++} __aligned(16);
++#else
++};
++#endif
++
++#ifdef CONFIG_RWLOCK_PI_PAIRED
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++void paired_mr_free_cache(struct task_struct *task);
++int paired_mr_read_interruptible(struct rwlock_pi_pair *pair);
++/* Caller keeps a zeroed guard alive until same-task guarded release. */
++int paired_mr_read_guarded(struct rwlock_pi_pair *pair, struct mr3_guard *guard);
++int paired_mr_release_guarded(struct rwlock_pi_pair *pair, struct mr3_guard *guard);
++int paired_mr_read_release(struct rwlock_pi_pair *pair);
++int paired_mr_write_release(struct rwlock_pi_pair *pair);
++int paired_mr_write_interruptible(struct rwlock_pi_pair *pair);
++#define __PAIR_SPILL(name) .spill_lock = __RT_MUTEX_INITIALIZER(name.spill_lock),
++#define __PAIR_BACKEND(name) { .gate = __RT_MUTEX_INITIALIZER(name.gate), \
++	.writers = ATOMIC_INIT(0), .admission = ATOMIC_LONG_INIT(0) }
++#else
++#define __PAIR_SPILL(name)
++#define __PAIR_BACKEND(name) __RWLOCK_PI_UNLOCKED(name)
++#endif
++#define __RWLOCK_PAIR_INITIALIZER(name) {				\
++	.front.paired.cookie = RWLOCK_PAIR_COOKIE(&(name).front),	\
++	__PAIR_SPILL(name)					\
++	.backend = __PAIR_BACKEND(name.backend),			\
++}
++
++void __rwlock_init_paired(struct rwlock_pi_pair *pair, const char *name,
++			  struct lock_class_key *key);
++#define rwlock_init_paired(p) do {					\
++	static struct lock_class_key __key;				\
++	BUILD_BUG_ON(!__same_type(*(p), struct rwlock_pi_pair));	\
++	__rwlock_init_paired((p), #p, &__key);				\
++} while (0)
++#else
++#define __RWLOCK_PAIR_INITIALIZER(name) { .front = __RW_LOCK_UNLOCKED(name.front) }
++#define rwlock_init_paired(p) rwlock_init(&(p)->front)
++#endif
++#define DEFINE_PAIRED_RWLOCK(name) \
++	struct rwlock_pi_pair name = __RWLOCK_PAIR_INITIALIZER(name)
++#endif
+diff --git a/include/linux/rwlock_types.h b/include/linux/rwlock_types.h
+index 3bd03e180..65f608141 100644
+--- a/include/linux/rwlock_types.h
++++ b/include/linux/rwlock_types.h
+@@ -9,7 +9,17 @@
+  * Released under the General Public License (GPL).
+  */
+ typedef struct {
++#ifdef CONFIG_RWLOCK_PI_PAIRED
++	union {
++		arch_rwlock_t raw_lock;
++		/* Preserve native 4-byte alignment. Pairs are 16-byte aligned. */
++		struct {
++			unsigned long cookie;
++		} __packed paired;
++	};
++#else
+ 	arch_rwlock_t raw_lock;
++#endif
+ #ifdef CONFIG_DEBUG_SPINLOCK
+ 	unsigned int magic, owner_cpu;
+ 	void *owner;
+diff --git a/include/linux/rwsem.h b/include/linux/rwsem.h
+index debdd9c3a..a532974cf 100644
+--- a/include/linux/rwsem.h
++++ b/include/linux/rwsem.h
+@@ -17,6 +17,11 @@
+ #include <linux/atomic.h>
+ #include <linux/err.h>
+ #include <linux/cleanup.h>
++#ifdef CONFIG_RWSEM_PI
++#include <linux/rtmutex.h>
++#define RWSEM_PI_READER_BIAS	(-2147483647 - 1)
++#define RWSEM_PI_WRITER_BIAS	(1 << 30)
++#endif
+ 
+ #ifdef CONFIG_RWSEM_SPIN_ON_OWNER
+ #include <linux/osq_lock.h>
+@@ -35,6 +40,10 @@
+  * cacheline bouncing problem.
+  */
+ struct rw_semaphore {
++#ifdef CONFIG_RWSEM_PI
++	union {
++	struct {
++#endif
+ 	atomic_long_t count;
+ 	/*
+ 	 * Write owner or one of the read owners as well flags regarding
+@@ -47,6 +56,18 @@ struct rw_semaphore {
+ #endif
+ 	raw_spinlock_t wait_lock;
+ 	struct list_head wait_list;
++#ifdef CONFIG_RWSEM_PI
++	};
++	struct {
++		atomic_t readers;
++		struct rt_mutex gate;
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++		struct task_struct __rcu *drainer;
++		bool fair_boost;
++#endif
++	} pi;
++	};
++#endif
+ #ifdef CONFIG_DEBUG_RWSEMS
+ 	void *magic;
+ #endif
+@@ -55,9 +76,21 @@ struct rw_semaphore {
+ #endif
+ };
+ 
+-/* In all implementations count != 0 means locked */
++static __always_inline bool rwsem_uses_pi(const struct rw_semaphore *sem)
++{
++#ifdef CONFIG_RWSEM_PI
++	return atomic_long_read(&sem->owner) & RT_MUTEX_PI_TAG;
++#else
++	return false;
++#endif
++}
++
+ static inline int rwsem_is_locked(struct rw_semaphore *sem)
+ {
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem))
++		return atomic_read(&sem->pi.readers) != RWSEM_PI_READER_BIAS;
++#endif
+ 	return atomic_long_read(&sem->count) != 0;
+ }
+ 
+@@ -110,14 +143,53 @@ do {								\
+ 	__init_rwsem((sem), #sem, &__key);			\
+ } while (0)
+ 
++#ifdef CONFIG_RWSEM_PI
++extern void __init_rwsem_pi(struct rw_semaphore *sem, const char *name,
++			   struct lock_class_key *key);
++#define init_rwsem_pi(sem) do { \
++	static struct lock_class_key __key; \
++	__init_rwsem_pi((sem), #sem, &__key); \
++} while (0)
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++void __init_rwsem_pi_boost(struct rw_semaphore *sem, const char *name,
++			   struct lock_class_key *key);
++#define init_rwsem_pi_boost(sem) do { \
++	static struct lock_class_key __key; \
++	__init_rwsem_pi_boost((sem), #sem, &__key); \
++} while (0)
++
++void rwsem_boost_read_acquired(struct rw_semaphore *sem);
++void rwsem_boost_read_releasing(struct rw_semaphore *sem);
++#endif
++#define DECLARE_RWSEM_PI(name) \
++	struct rw_semaphore name = { \
++		.pi = { .readers = ATOMIC_INIT(RWSEM_PI_READER_BIAS), \
++			.gate = __RT_MUTEX_INITIALIZER_TAG(name.pi.gate, RT_MUTEX_PI_TAG) }, \
++		__RWSEM_DEBUG_INIT(name) \
++		__RWSEM_DEP_MAP_INIT(name) \
++	}
++#else
++#define init_rwsem_pi(sem)	init_rwsem(sem)
++#define DECLARE_RWSEM_PI(name)	DECLARE_RWSEM(name)
++#endif
++
+ /*
+- * This is the same regardless of which rwsem implementation that is being used.
+- * It is just a heuristic meant to be called by somebody alreadying holding the
+- * rwsem to see if somebody from an incompatible type is wanting access to the
+- * lock.
++ * Heuristic meant to be called by a current holder to check whether another
++ * task is waiting for the rwsem (a draining writer or a gate waiter,
++ * including during writer handoff after downgrade).
+  */
+ static inline int rwsem_is_contended(struct rw_semaphore *sem)
+ {
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem)) {
++		int count = atomic_read(&sem->pi.readers);
++
++		if (count > 0 && count != RWSEM_PI_WRITER_BIAS)
++			return 1;
++		return ((unsigned long)READ_ONCE(sem->pi.gate.owner) &
++			RT_MUTEX_HAS_WAITERS) != 0;
++	}
++#endif
+ 	return !list_empty(&sem->wait_list);
+ }
+ 
+@@ -198,14 +270,18 @@ do {								\
+  * [ This API should be avoided as much as possible - the
+  *   proper abstraction for this case is completions. ]
+  */
+-extern void down_read_non_owner(struct rw_semaphore *sem);
+-extern void up_read_non_owner(struct rw_semaphore *sem);
+ #else
+ # define down_read_nested(sem, subclass)		down_read(sem)
+ # define down_read_killable_nested(sem, subclass)	down_read_killable(sem)
+ # define down_write_nest_lock(sem, nest_lock)	down_write(sem)
+ # define down_write_nested(sem, subclass)	down_write(sem)
+ # define down_write_killable_nested(sem, subclass)	down_write_killable(sem)
++#endif
++
++#if defined(CONFIG_DEBUG_LOCK_ALLOC) || defined(CONFIG_RWSEM_PI)
++extern void down_read_non_owner(struct rw_semaphore *sem);
++extern void up_read_non_owner(struct rw_semaphore *sem);
++#else
+ # define down_read_non_owner(sem)		down_read(sem)
+ # define up_read_non_owner(sem)			up_read(sem)
+ #endif
+diff --git a/include/linux/sched.h b/include/linux/sched.h
+index 1c5bd595f..e7a6a052f 100644
+--- a/include/linux/sched.h
++++ b/include/linux/sched.h
+@@ -640,6 +640,31 @@ struct wake_q_node {
+ 	struct wake_q_node *next;
+ };
+ 
++#ifdef CONFIG_RWLOCK_PI_MULTI
++/* One link per live read slot, sorted by priority under task->pi_lock. */
++struct rw_mr_source {
++	struct rw_mr_source *next;
++	int prio;
++	/* Immutable registry CPU while linked. Uses existing padding. */
++	unsigned int bucket_cpu;
++};
++
++struct rwlock_mr3;
++struct wait_queue_head;
++struct mr3_link {
++	struct list_head list;
++	struct rwlock_mr3 *lock;
++};
++
++/* One stable, caller-owned guard per acquisition, through same-task unlock. */
++struct mr3_guard {
++	struct mr3_link link;
++	struct task_struct *owner;
++	struct rw_mr_source source;
++	struct wait_queue_head *drain;	/* bucket-locked, NULL until enrolled */
++};
++#endif
++
+ struct task_struct {
+ #ifdef CONFIG_THREAD_INFO_IN_TASK
+ 	/*
+@@ -693,6 +718,12 @@ struct task_struct {
+ 
+ 	const struct sched_class	*sched_class;
+ 	struct sched_entity		se;
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	struct rw_semaphore		*rwsem_boost_held[4];
++	struct list_head		rwsem_boost_node;
++	unsigned int			rwsem_boost_nr;
++	bool				rwsem_boost_active;
++#endif
+ 	struct sched_rt_entity		rt;
+ #ifdef CONFIG_CGROUP_SCHED
+ 	struct task_group		*sched_task_group;
+@@ -1012,6 +1043,17 @@ struct task_struct {
+ #ifdef CONFIG_RT_MUTEXES
+ 	/* PI waiters blocked on a rt_mutex held by this task: */
+ 	struct rb_root_cached		pi_waiters;
++#ifdef CONFIG_RWLOCK_PI_MULTI
++	struct rw_mr_source		*mr_sources;
++	struct irq_work			*mr_notify;
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++	struct paired_reader		*paired_readers;
++	unsigned int			paired_deep;	/* owned per-lock reserve slots */
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
++	bool				paired_fail_alloc;
++#endif
++#endif
++#endif
+ 	/* Updated under owner's pi_lock and rq lock */
+ 	struct task_struct		*pi_top_task;
+ 	/* Deadlock detection and priority inheritance handling: */
+@@ -1366,6 +1408,10 @@ struct task_struct {
+ 	struct callback_head		mce_kill_me;
+ 	int				mce_count;
+ #endif
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++	/* Task-private emergency slots, never shared across fork. */
++	struct mr3_guard		paired_spill[2];
++#endif
+ 
+ 	/*
+ 	 * New fields for task_struct should be added above here, so that
+diff --git a/include/trace/events/sched.h b/include/trace/events/sched.h
+index 5039af667..a7c26e3ef 100644
+--- a/include/trace/events/sched.h
++++ b/include/trace/events/sched.h
+@@ -524,6 +524,12 @@ DEFINE_EVENT(sched_stat_runtime, sched_stat_runtime,
+  * Tracepoint for showing priority inheritance modifying a tasks
+  * priority.
+  */
++#ifdef CONFIG_RWLOCK_PI_MULTI
++#define __mr_trace_prio(p, prio_) ((p)->mr_sources ? \
++		min((p)->mr_sources->prio, (prio_)) : (prio_))
++#else
++#define __mr_trace_prio(p, prio_) (prio_)
++#endif
+ TRACE_EVENT(sched_pi_setprio,
+ 
+ 	TP_PROTO(struct task_struct *tsk, struct task_struct *pi_task),
+@@ -541,9 +547,9 @@ TRACE_EVENT(sched_pi_setprio,
+ 		memcpy(__entry->comm, tsk->comm, TASK_COMM_LEN);
+ 		__entry->pid		= tsk->pid;
+ 		__entry->oldprio	= tsk->prio;
+-		__entry->newprio	= pi_task ?
++		__entry->newprio = __mr_trace_prio(tsk, pi_task ?
+ 				min(tsk->normal_prio, pi_task->prio) :
+-				tsk->normal_prio;
++				tsk->normal_prio);
+ 		/* XXX SCHED_DEADLINE bits missing */
+ 	),
+ 
+@@ -552,6 +558,7 @@ TRACE_EVENT(sched_pi_setprio,
+ 			__entry->oldprio, __entry->newprio)
+ );
+ 
++#undef __mr_trace_prio
+ #ifdef CONFIG_DETECT_HUNG_TASK
+ TRACE_EVENT(sched_process_hang,
+ 	TP_PROTO(struct task_struct *tsk),
+diff --git a/kernel/Kconfig.locks b/kernel/Kconfig.locks
+index 3de8fd118..18dbfcd94 100644
+--- a/kernel/Kconfig.locks
++++ b/kernel/Kconfig.locks
+@@ -228,6 +228,115 @@ config MUTEX_SPIN_ON_OWNER
+ 	def_bool y
+ 	depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW
+ 
++config MUTEX_PI
++	bool "Opt-in priority inheritance for mutexes"
++	depends on RT_MUTEXES
++	help
++	  Enable priority inheritance for kernel mutexes explicitly initialized
++	  with mutex_init_pi() or DEFINE_MUTEX_PI(). Existing mutexes, including
++	  ww_mutexes, continue to use the normal mutex implementation.
++	  Without this option both PI initializers create normal mutexes.
++
++config RWSEM_PI
++	bool "Opt-in priority inheritance for rwsems"
++	depends on RT_MUTEXES
++	help
++	  Use an RT-Mutex admission gate for rwsems explicitly initialized
++	  with init_rwsem_pi() or DECLARE_RWSEM_PI(). An active writer can
++	  inherit priority; readers draining for a writer do not. Paired
++	  non-owner reads participate in exclusion and drain, but do not
++	  register a task for scheduler boost. All other rwsems continue
++	  to use the native implementation.
++
++config RWSEM_PI_SCHED_BOOST
++	bool "Experimental fair-class boost for PI rwsem readers"
++	depends on RWSEM_PI && SMP
++	default n
++	help
++	  Allow PI rwsems initialized by init_rwsem_pi_boost() to give active
++	  fair-class readers a temporary weight boost during writer drain.
++	  Only owner-tracked reads in task context receive the boost. It does
++	  not change task priorities or replace RT-Mutex PI.
++
++config RWLOCK_PI
++	bool "Task-context opt-in PI reader/writer locks"
++	default n
++	depends on RT_MUTEXES && PREEMPT_COUNT
++	help
++	  Provide rwlock_pi_t for explicitly initialized task-context PI locks.
++	  Only TASK_RUNNING, sleepable process context with interrupts enabled
++	  is supported. Locks may migrate; recursive locking, upgrades, BH/IRQ
++	  variants and implicit per-CPU/RCU protection are not supported.
++	  Without this option the type and six operations map to native rwlock_t;
++	  callers must also obey native non-sleeping critical-section rules.
++
++config RWLOCK_PI_PAIRED
++	bool "Experimental paired PI dispatch for x86-64 rwlock_t"
++	depends on RWLOCK_PI && X86_64 && SMP && QUEUED_RWLOCKS && QUEUED_SPINLOCKS
++	default n
++	help
++	  Allow the six basic rwlock operations on the front member of
++	  struct rwlock_pi_pair to use a co-located sleeping PI backend.
++	  The generic rwlock_t pointer path retains a byte check. Audited
++	  spin-only objects may use DEFINE_NATIVE_RWLOCK to avoid that
++	  check in non-debug builds. A pointer to a full pair enters the
++	  PI path directly, still checking its address-bound cookie.
++	  The paired object must remain at its original 16-byte aligned
++	  address from initialization until all users have stopped.
++	  Only explicitly paired locks in sleepable task context qualify.
++	  Never use raw, architecture, IRQ or BH operations on a pair.
++	  Rebuild all modules. Say N unless testing the experiment.
++
++config RWLOCK_PI_MULTI
++	bool "Experimental reader donation for sleepable task locks"
++	depends on X86_64 && SMP && IRQ_WORK && RWLOCK_PI
++	default n
++	help
++	  Enable a separate, caller-tracked reader API. A blocked writer
++	  can donate a fixed real-time priority to active readers. Use only
++	  in sleepable task context with same-task unlock, no recursion,
++	  upgrades or circular dependencies. No deadline budget transfer.
++	  Changes task_struct. Rebuild all modules. Say N for the base demo.
++
++config RWLOCK_PI_PAIRED_MR
++	bool "Use multi-reader PI for explicitly paired rwlocks"
++	depends on RWLOCK_PI_PAIRED && RWLOCK_PI_MULTI
++	default n
++	help
++	  Replace the paired backend with MR. Task context only, after
++	  early init, same-task release, no recursion or upgrades. Each
++	  task caches one reader record until task destruction. On memory
++	  pressure eight shared emergency records preserve donor links.
++	  Two task-private guards cover concurrent allocation failures
++	  beyond the pool. Deeper reads can borrow from 64 additional
++	  records shared across all pairs. If none are available, readers
++	  serialize on a dedicated PI mutex per pair to use its guard.
++	  Keep a consistent lock order and do not depend on simultaneous
++	  admission of other readers.
++	  Try-read can fail without a record. Rebuild all modules.
++
++config RWLOCK_PI_PAIRED_MR_TEST
++	bool "Enable fault injection for paired MR reader allocations"
++	depends on RWLOCK_PI_PAIRED_MR
++	default n
++	help
++	  Test kernels only. Allow a test module to fail the next reader
++	  allocation in the current task.
++	  This exercises emergency admission, cancellation and the failed
++	  trylock path without affecting allocations by other tasks.
++	  Disable this option outside the isolated QEMU test image.
++
++config LOCK_PI_STATS
++	bool "Runtime statistics for opt-in PI locks (/proc/lock_pi_stats)"
++	default n
++	depends on PROC_FS && (MUTEX_PI || RWSEM_PI || RWLOCK_PI)
++	help
++	  Expose lightweight runtime counters for PI priority boosting,
++	  multi-hop chain propagation, rwbase drain waits, and rwsem
++	  scheduler boost via /proc/lock_pi_stats (write "0" to reset).
++	  Counters are updated only on slow/boost paths and do not change
++	  lock object sizes.
++
+ config RWSEM_SPIN_ON_OWNER
+        def_bool y
+        depends on SMP && ARCH_SUPPORTS_ATOMIC_RMW
+diff --git a/kernel/fork.c b/kernel/fork.c
+index c39de3ee8..dc270a7e9 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -13,6 +13,9 @@
+  */
+ 
+ #include <linux/anon_inodes.h>
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++#include <linux/rwlock_pi.h>
++#endif
+ #include <linux/slab.h>
+ #include <linux/sched/autogroup.h>
+ #include <linux/sched/mm.h>
+@@ -458,6 +461,10 @@ void free_task(struct task_struct *tsk)
+ 	 * by now.
+ 	 */
+ 	WARN_ON_ONCE(refcount_read(&tsk->stack_refcount) != 0);
++#endif
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++	/* Only an idle cached reader can survive a valid task exit. */
++	paired_mr_free_cache(tsk);
+ #endif
+ 	rt_mutex_debug_task_free(tsk);
+ 	ftrace_graph_exit_task(tsk);
+@@ -882,6 +889,16 @@ static struct task_struct *dup_task_struct(struct task_struct *orig, int node)
+ 	stack_vm_area = task_stack_vm_area(tsk);
+ 
+ 	err = arch_dup_task_struct(tsk, orig);
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++	/* Never share the parent's list, even on fork error paths. */
++	tsk->paired_readers = NULL;
++	tsk->paired_deep = 0;
++	/* The child must never inherit a live registry link. */
++	memset(tsk->paired_spill, 0, sizeof(tsk->paired_spill));
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
++	tsk->paired_fail_alloc = false;
++#endif
++#endif
+ 
+ 	/*
+ 	 * arch_dup_task_struct() clobbers the stack-related fields.  Make
+@@ -1667,6 +1684,10 @@ static void rt_mutex_init_task(struct task_struct *p)
+ 	raw_spin_lock_init(&p->pi_lock);
+ #ifdef CONFIG_RT_MUTEXES
+ 	p->pi_waiters = RB_ROOT_CACHED;
++#ifdef CONFIG_RWLOCK_PI_MULTI
++	p->mr_sources = NULL;
++	p->mr_notify = NULL;
++#endif
+ 	p->pi_top_task = NULL;
+ 	p->pi_blocked_on = NULL;
+ #endif
+diff --git a/kernel/locking/Makefile b/kernel/locking/Makefile
+index 6d11cfb9b..3ee3686dc 100644
+--- a/kernel/locking/Makefile
++++ b/kernel/locking/Makefile
+@@ -32,3 +32,11 @@ obj-$(CONFIG_QUEUED_RWLOCKS) += qrwlock.o
+ obj-$(CONFIG_LOCK_TORTURE_TEST) += locktorture.o
+ obj-$(CONFIG_WW_MUTEX_SELFTEST) += test-ww_mutex.o
+ obj-$(CONFIG_LOCK_EVENT_COUNTS) += lock_events.o
++
++ifneq ($(filter y,$(CONFIG_RWSEM_PI) $(CONFIG_RWLOCK_PI)),)
++obj-y += rwbase_pi.o
++endif
++
++obj-$(CONFIG_RWLOCK_PI) += rwlock_pi.o
++obj-$(CONFIG_RWLOCK_PI_MULTI) += rwlock_mr3.o
++obj-$(CONFIG_LOCK_PI_STATS) += lock_pi_stats.o
+diff --git a/kernel/locking/lock_pi_stats.c b/kernel/locking/lock_pi_stats.c
+new file mode 100644
+index 000000000..dc17e198a
+--- /dev/null
++++ b/kernel/locking/lock_pi_stats.c
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Lightweight runtime observability counters for opt-in PI locks and
++ * rwsem scheduler boost, exposed via /proc/lock_pi_stats.
++ */
++#include <linux/atomic.h>
++#include <linux/cpumask.h>
++#include <linux/init.h>
++#include <linux/lock_pi_stats.h>
++#include <linux/percpu.h>
++#include <linux/proc_fs.h>
++#include <linux/seq_file.h>
++#include <linux/uaccess.h>
++
++struct lock_pi_cpu_stats {
++	unsigned long cnt[LOCK_PI_STAT_NR];
++};
++
++static DEFINE_PER_CPU(struct lock_pi_cpu_stats, lock_pi_cpu_stats);
++static atomic_t lock_pi_max_chain_depth = ATOMIC_INIT(0);
++
++static const char * const lock_pi_stat_names[LOCK_PI_STAT_NR] = {
++	[LOCK_PI_STAT_BOOST]			= "pi_boost",
++	[LOCK_PI_STAT_DEBOOST]			= "pi_deboost",
++	[LOCK_PI_STAT_CHAIN_WALK]		= "pi_chain_walk",
++	[LOCK_PI_STAT_CANCEL]			= "pi_waiter_cancel",
++	[LOCK_PI_STAT_RW_DRAIN]			= "rwbase_pi_drain_sleep",
++	[LOCK_PI_STAT_BOOST_C_ENQUEUE]		= "boost_c_lazy_enqueue",
++	[LOCK_PI_STAT_BOOST_C_REWEIGHT_UP]	= "boost_c_reweight_up",
++	[LOCK_PI_STAT_BOOST_C_REWEIGHT_DOWN]	= "boost_c_reweight_down",
++	[LOCK_PI_STAT_BOOST_C_SLOT_FULL]	= "boost_c_slot_full",
++};
++
++void lock_pi_stats_inc(enum lock_pi_stat_id id)
++{
++	if ((unsigned int)id < LOCK_PI_STAT_NR)
++		this_cpu_inc(lock_pi_cpu_stats.cnt[id]);
++}
++
++void lock_pi_stats_record_chain_depth(unsigned int depth)
++{
++	int cur = atomic_read(&lock_pi_max_chain_depth);
++
++	while ((int)depth > cur) {
++		if (atomic_try_cmpxchg(&lock_pi_max_chain_depth, &cur, (int)depth))
++			break;
++	}
++}
++
++static int lock_pi_stats_show(struct seq_file *m, void *v)
++{
++	int i, cpu;
++
++	seq_puts(m, "# pi_*: all RT-Mutex users, including PI futexes (write 0 to reset)\n"
++		    "# rwbase_pi_*: opt-in rwsem/rwlock; boost_c_*: rwsem scheduler boost\n");
++	for (i = 0; i < LOCK_PI_STAT_NR; i++) {
++		u64 sum = 0;
++
++		for_each_possible_cpu(cpu)
++			sum += READ_ONCE(per_cpu(lock_pi_cpu_stats.cnt[i], cpu));
++		seq_printf(m, "%-24s %llu\n", lock_pi_stat_names[i], sum);
++	}
++	seq_printf(m, "%-24s %d\n", "pi_max_chain_depth",
++		   atomic_read(&lock_pi_max_chain_depth));
++	return 0;
++}
++
++static int lock_pi_stats_open(struct inode *inode, struct file *file)
++{
++	return single_open(file, lock_pi_stats_show, NULL);
++}
++
++static ssize_t lock_pi_stats_write(struct file *file, const char __user *ubuf,
++				   size_t count, loff_t *ppos)
++{
++	char buf[8];
++	size_t len = min(count, sizeof(buf) - 1);
++	int cpu, i;
++
++	if (copy_from_user(buf, ubuf, len))
++		return -EFAULT;
++	buf[len] = '\0';
++	if (buf[0] != '0')
++		return -EINVAL;
++
++	for_each_possible_cpu(cpu) {
++		struct lock_pi_cpu_stats *s = per_cpu_ptr(&lock_pi_cpu_stats, cpu);
++
++		for (i = 0; i < LOCK_PI_STAT_NR; i++)
++			WRITE_ONCE(s->cnt[i], 0);
++	}
++	atomic_set(&lock_pi_max_chain_depth, 0);
++	return count;
++}
++
++static const struct proc_ops lock_pi_stats_proc_ops = {
++	.proc_open	= lock_pi_stats_open,
++	.proc_read	= seq_read,
++	.proc_write	= lock_pi_stats_write,
++	.proc_lseek	= seq_lseek,
++	.proc_release	= single_release,
++};
++
++static int __init lock_pi_stats_init(void)
++{
++	if (!proc_create("lock_pi_stats", 0644, NULL, &lock_pi_stats_proc_ops))
++		pr_warn("lock_pi_stats: failed to create /proc/lock_pi_stats\n");
++	return 0;
++}
++late_initcall(lock_pi_stats_init);
+diff --git a/kernel/locking/locktorture.c b/kernel/locking/locktorture.c
+index 62d215b2e..50e3610cd 100644
+--- a/kernel/locking/locktorture.c
++++ b/kernel/locking/locktorture.c
+@@ -353,6 +353,45 @@ static struct lock_torture_ops mutex_lock_ops = {
+ 	.name		= "mutex_lock"
+ };
+ 
++#ifdef CONFIG_MUTEX_PI
++static struct mutex torture_pi_mutex;
++torture_param(bool, pi_mix, false, "Pin mutex_pi_lock writers with mixed policies");
++torture_param(bool, pi_mix_paced, false, "Pace normal-policy writers as well as FIFO writers");
++
++static void torture_pi_mutex_init(void)
++{
++	mutex_init_pi(&torture_pi_mutex);
++}
++
++static int torture_pi_mutex_lock(void) __acquires(torture_pi_mutex)
++{
++	mutex_lock(&torture_pi_mutex);
++	return 0;
++}
++
++static void torture_pi_mutex_unlock(void) __releases(torture_pi_mutex)
++{
++	mutex_unlock(&torture_pi_mutex);
++}
++
++static void torture_pi_mutex_delay(struct torture_random_state *trsp)
++{
++	if (pi_mix)
++		udelay(100);
++	else
++		torture_mutex_delay(trsp);
++}
++
++static struct lock_torture_ops mutex_pi_lock_ops = {
++	.init		= torture_pi_mutex_init,
++	.writelock	= torture_pi_mutex_lock,
++	.write_delay	= torture_pi_mutex_delay,
++	.task_boost	= torture_boost_dummy,
++	.writeunlock	= torture_pi_mutex_unlock,
++	.name		= "mutex_pi_lock",
++};
++#endif
++
+ #include <linux/ww_mutex.h>
+ static DEFINE_WD_CLASS(torture_ww_class);
+ static DEFINE_WW_MUTEX(torture_ww_mutex_0, &torture_ww_class);
+@@ -616,8 +655,33 @@ static int lock_torture_writer(void *arg)
+ 
+ 	VERBOSE_TOROUT_STRING("lock_torture_writer task started");
+ 	set_user_nice(current, MAX_NICE);
++#ifdef CONFIG_MUTEX_PI
++	if (pi_mix) {
++		int id = lwsp - cxt.lwsa;
++		unsigned int cpu = cpumask_local_spread(id, NUMA_NO_NODE);
++		int group = id / num_online_cpus() % 4;
++
++		if (WARN_ON_ONCE(set_cpus_allowed_ptr(current, cpumask_of(cpu)))) {
++			lwsp->n_lock_fail++;
++			goto stopping;
++		}
++		if (group == 0)
++			sched_set_fifo(current);
++		else if (group == 1)
++			sched_set_fifo_low(current);
++		else
++			sched_set_normal(current, group == 2 ? 0 : 10);
++		pr_info("PI_TORTURE_WRITER,%d,%u,%d,%d\n", id, cpu,
++			current->policy, current->normal_prio);
++	}
++#endif
+ 
+ 	do {
++#ifdef CONFIG_MUTEX_PI
++		/* Leave capacity for the normal-policy writers and guest tasks. */
++		if (pi_mix && (current->policy == SCHED_FIFO || pi_mix_paced))
++			schedule_timeout_uninterruptible(msecs_to_jiffies(5));
++#endif
+ 		if ((torture_random(&rand) & 0xfffff) == 0)
+ 			schedule_timeout_uninterruptible(1);
+ 
+@@ -638,6 +702,11 @@ static int lock_torture_writer(void *arg)
+ 	} while (!torture_must_stop());
+ 
+ 	cxt.cur_ops->task_boost(NULL); /* reset prio */
++#ifdef CONFIG_MUTEX_PI
++	if (pi_mix)
++		sched_set_normal(current, 0);
++stopping:
++#endif
+ 	torture_kthread_stopping("lock_torture_writer");
+ 	return 0;
+ }
+@@ -840,6 +909,9 @@ static int __init lock_torture_init(void)
+ 		&spin_lock_ops, &spin_lock_irq_ops,
+ 		&rw_lock_ops, &rw_lock_irq_ops,
+ 		&mutex_lock_ops,
++#ifdef CONFIG_MUTEX_PI
++		&mutex_pi_lock_ops,
++#endif
+ 		&ww_mutex_lock_ops,
+ #ifdef CONFIG_RT_MUTEXES
+ 		&rtmutex_lock_ops,
+@@ -874,6 +946,13 @@ static int __init lock_torture_init(void)
+ 		goto unwind;
+ 	}
+ 
++#ifdef CONFIG_MUTEX_PI
++	if (pi_mix && (cxt.cur_ops != &mutex_pi_lock_ops || shuffle_interval || onoff_interval)) {
++		pr_err("pi_mix requires mutex_pi_lock with shuffling and hotplug disabled\n");
++		firsterr = -EINVAL;
++		goto unwind;
++	}
++#endif
+ 	if (cxt.cur_ops->init)
+ 		cxt.cur_ops->init();
+ 
+diff --git a/kernel/locking/mutex.c b/kernel/locking/mutex.c
+index 860619016..f9a31d5af 100644
+--- a/kernel/locking/mutex.c
++++ b/kernel/locking/mutex.c
+@@ -36,6 +36,32 @@
+ # include "mutex.h"
+ #endif
+ 
++#ifdef CONFIG_MUTEX_PI
++#include "rtmutex_common.h"
++
++static_assert(L1_CACHE_BYTES >= 2 * RT_MUTEX_PI_TAG);
++static_assert(offsetof(struct mutex, owner) == offsetof(struct mutex, pi_lock.owner));
++static_assert(sizeof_field(struct mutex, owner) == sizeof_field(struct rt_mutex, owner));
++
++void __mutex_init_pi(struct mutex *lock, const char *name,
++		     struct lock_class_key *key)
++{
++	__rt_mutex_init(&lock->pi_lock, name, key);
++	debug_mutex_init(lock, name, key);
++	lock->pi_lock.owner = (struct task_struct *)RT_MUTEX_PI_TAG;
++}
++EXPORT_SYMBOL(__mutex_init_pi);
++#endif
++
++static inline bool mutex_uses_pi(const struct mutex *lock)
++{
++#ifdef CONFIG_MUTEX_PI
++	return atomic_long_read(&lock->owner) & RT_MUTEX_PI_TAG;
++#else
++	return false;
++#endif
++}
++
+ void
+ __mutex_init(struct mutex *lock, const char *name, struct lock_class_key *key)
+ {
+@@ -64,6 +90,9 @@ EXPORT_SYMBOL(__mutex_init);
+ #define MUTEX_FLAG_PICKUP	0x04
+ 
+ #define MUTEX_FLAGS		0x07
++#ifdef CONFIG_MUTEX_PI
++static_assert(!(MUTEX_FLAGS & RT_MUTEX_PI_TAG));
++#endif
+ 
+ /*
+  * Internal helper function; C doesn't allow us to hide it :/
+@@ -72,6 +101,10 @@ EXPORT_SYMBOL(__mutex_init);
+  */
+ static inline struct task_struct *__mutex_owner(struct mutex *lock)
+ {
++#ifdef CONFIG_MUTEX_PI
++	if (mutex_uses_pi(lock))
++		return rt_mutex_owner(&lock->pi_lock);
++#endif
+ 	return (struct task_struct *)(atomic_long_read(&lock->owner) & ~MUTEX_FLAGS);
+ }
+ 
+@@ -290,7 +323,15 @@ void __sched mutex_lock(struct mutex *lock)
+ {
+ 	might_sleep();
+ 
++#if defined(CONFIG_MUTEX_PI) && !defined(CONFIG_DEBUG_MUTEXES)
++	if (mutex_uses_pi(lock)) {
++		rt_mutex_lock_nolockdep(&lock->pi_lock, TASK_UNINTERRUPTIBLE);
++		return;
++	}
+ 	if (!__mutex_trylock_fast(lock))
++#else
++	if (mutex_uses_pi(lock) || !__mutex_trylock_fast(lock))
++#endif
+ 		__mutex_lock_slowpath(lock);
+ }
+ EXPORT_SYMBOL(mutex_lock);
+@@ -743,6 +784,16 @@ static noinline void __sched __mutex_unlock_slowpath(struct mutex *lock, unsigne
+  */
+ void __sched mutex_unlock(struct mutex *lock)
+ {
++#ifdef CONFIG_MUTEX_PI
++	if (mutex_uses_pi(lock)) {
++#ifdef CONFIG_DEBUG_MUTEXES
++		DEBUG_LOCKS_WARN_ON(lock->magic != lock);
++#endif
++		mutex_release(&lock->dep_map, _RET_IP_);
++		rt_mutex_unlock_nolockdep(&lock->pi_lock);
++		return;
++	}
++#endif
+ #ifndef CONFIG_DEBUG_LOCK_ALLOC
+ 	if (__mutex_unlock_fast(lock))
+ 		return;
+@@ -1106,6 +1157,21 @@ static int __sched
+ __mutex_lock(struct mutex *lock, long state, unsigned int subclass,
+ 	     struct lockdep_map *nest_lock, unsigned long ip)
+ {
++#ifdef CONFIG_MUTEX_PI
++	if (mutex_uses_pi(lock)) {
++		int ret;
++
++		might_sleep();
++#ifdef CONFIG_DEBUG_MUTEXES
++		DEBUG_LOCKS_WARN_ON(lock->magic != lock);
++#endif
++		mutex_acquire_nest(&lock->dep_map, subclass, 0, nest_lock, ip);
++		ret = rt_mutex_lock_nolockdep(&lock->pi_lock, state);
++		if (ret)
++			mutex_release(&lock->dep_map, ip);
++		return ret;
++	}
++#endif
+ 	return __mutex_lock_common(lock, state, subclass, nest_lock, ip, NULL, false);
+ }
+ 
+@@ -1155,8 +1221,7 @@ mutex_lock_io_nested(struct mutex *lock, unsigned int subclass)
+ 	might_sleep();
+ 
+ 	token = io_schedule_prepare();
+-	__mutex_lock_common(lock, TASK_UNINTERRUPTIBLE,
+-			    subclass, NULL, _RET_IP_, NULL, 0);
++	__mutex_lock(lock, TASK_UNINTERRUPTIBLE, subclass, NULL, _RET_IP_);
+ 	io_schedule_finish(token);
+ }
+ EXPORT_SYMBOL_GPL(mutex_lock_io_nested);
+@@ -1313,7 +1378,13 @@ int __sched mutex_lock_interruptible(struct mutex *lock)
+ {
+ 	might_sleep();
+ 
++#if defined(CONFIG_MUTEX_PI) && !defined(CONFIG_DEBUG_MUTEXES)
++	if (mutex_uses_pi(lock))
++		return rt_mutex_lock_nolockdep(&lock->pi_lock, TASK_INTERRUPTIBLE);
+ 	if (__mutex_trylock_fast(lock))
++#else
++	if (!mutex_uses_pi(lock) && __mutex_trylock_fast(lock))
++#endif
+ 		return 0;
+ 
+ 	return __mutex_lock_interruptible_slowpath(lock);
+@@ -1337,7 +1408,13 @@ int __sched mutex_lock_killable(struct mutex *lock)
+ {
+ 	might_sleep();
+ 
++#if defined(CONFIG_MUTEX_PI) && !defined(CONFIG_DEBUG_MUTEXES)
++	if (mutex_uses_pi(lock))
++		return rt_mutex_lock_nolockdep(&lock->pi_lock, TASK_KILLABLE);
+ 	if (__mutex_trylock_fast(lock))
++#else
++	if (!mutex_uses_pi(lock) && __mutex_trylock_fast(lock))
++#endif
+ 		return 0;
+ 
+ 	return __mutex_lock_killable_slowpath(lock);
+@@ -1421,7 +1498,12 @@ int __sched mutex_trylock(struct mutex *lock)
+ 	DEBUG_LOCKS_WARN_ON(lock->magic != lock);
+ #endif
+ 
+-	locked = __mutex_trylock(lock);
++#ifdef CONFIG_MUTEX_PI
++	if (mutex_uses_pi(lock))
++		locked = rt_mutex_trylock_nolockdep(&lock->pi_lock);
++	else
++#endif
++		locked = __mutex_trylock(lock);
+ 	if (locked)
+ 		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
+ 
+diff --git a/kernel/locking/rtmutex.c b/kernel/locking/rtmutex.c
+index 9cfe7f0aa..657b7858c 100644
+--- a/kernel/locking/rtmutex.c
++++ b/kernel/locking/rtmutex.c
+@@ -19,14 +19,21 @@
+ #include <linux/sched/wake_q.h>
+ #include <linux/sched/debug.h>
+ #include <linux/timer.h>
++#include <linux/lock_pi_stats.h>
+ 
+ #include "rtmutex_common.h"
++#ifdef CONFIG_RWLOCK_PI_MULTI
++#include <linux/rwlock_mr3.h>
++#include <linux/sched/stat.h>
++#endif
+ 
+ /*
+  * lock->owner state tracking:
+  *
+  * lock->owner holds the task_struct pointer of the owner. Bit 0
+- * is used to keep track of the "lock has waiters" state.
++ * is used to keep track of the "lock has waiters" state. The optional
++ * RT_MUTEX_PI_TAG is immutable and independent of owner/waiter state. The
++ * state table and transition examples below omit this tag for clarity.
+  *
+  * owner	bit0
+  * NULL		0	lock is free (fast acquire possible)
+@@ -49,24 +56,46 @@
+  * set this bit before looking at the lock.
+  */
+ 
+-static void
+-rt_mutex_set_owner(struct rt_mutex *lock, struct task_struct *owner)
++static inline unsigned long rt_mutex_owner_tag(struct rt_mutex *lock)
++{
++	return (unsigned long)READ_ONCE(lock->owner) & RT_MUTEX_PI_TAG;
++}
++
++static inline struct task_struct *
++rt_mutex_owner_encode(struct rt_mutex *lock, struct task_struct *owner)
+ {
+-	unsigned long val = (unsigned long)owner;
++	unsigned long val = (unsigned long)owner | rt_mutex_owner_tag(lock);
+ 
+ 	if (rt_mutex_has_waiters(lock))
+ 		val |= RT_MUTEX_HAS_WAITERS;
+ 
+-	WRITE_ONCE(lock->owner, (struct task_struct *)val);
++	return (struct task_struct *)val;
++}
++
++static inline void
++rt_mutex_set_owner(struct rt_mutex *lock, struct task_struct *owner)
++{
++	/* The previous owner may have released without taking wait_lock. */
++	xchg_acquire(&lock->owner, rt_mutex_owner_encode(lock, owner));
+ }
+ 
++static inline void rt_mutex_clear_owner(struct rt_mutex *lock)
++{
++	WRITE_ONCE(lock->owner, rt_mutex_owner_encode(lock, NULL));
++}
++
++/*
++ * wait_lock serializes slow-path writers, but owner probes and fast-path
++ * cmpxchg can still observe the word. Keep the owner and flags together.
++ */
+ static inline void clear_rt_mutex_waiters(struct rt_mutex *lock)
+ {
+-	lock->owner = (struct task_struct *)
+-			((unsigned long)lock->owner & ~RT_MUTEX_HAS_WAITERS);
++	unsigned long owner = (unsigned long)READ_ONCE(lock->owner);
++
++	WRITE_ONCE(lock->owner, (struct task_struct *)(owner & ~RT_MUTEX_HAS_WAITERS));
+ }
+ 
+-static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
++static void fixup_rt_mutex_waiters(struct rt_mutex *lock, bool acquire_lock)
+ {
+ 	unsigned long owner, *p = (unsigned long *) &lock->owner;
+ 
+@@ -132,8 +161,12 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
+ 	 * still set.
+ 	 */
+ 	owner = READ_ONCE(*p);
+-	if (owner & RT_MUTEX_HAS_WAITERS)
+-		WRITE_ONCE(*p, owner & ~RT_MUTEX_HAS_WAITERS);
++	if (owner & RT_MUTEX_HAS_WAITERS) {
++		if (acquire_lock)
++			xchg_acquire(p, owner & ~RT_MUTEX_HAS_WAITERS);
++		else
++			WRITE_ONCE(*p, owner & ~RT_MUTEX_HAS_WAITERS);
++	}
+ }
+ 
+ /*
+@@ -141,8 +174,25 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
+  * set up.
+  */
+ #ifndef CONFIG_DEBUG_RT_MUTEXES
+-# define rt_mutex_cmpxchg_acquire(l,c,n) (cmpxchg_acquire(&l->owner, c, n) == c)
+-# define rt_mutex_cmpxchg_release(l,c,n) (cmpxchg_release(&l->owner, c, n) == c)
++static inline bool rt_mutex_cmpxchg_acquire(struct rt_mutex *lock,
++					    struct task_struct *old,
++					    struct task_struct *new,
++					    unsigned long tag)
++{
++	old = (void *)((unsigned long)old | tag);
++	new = (void *)((unsigned long)new | tag);
++	return cmpxchg_acquire(&lock->owner, old, new) == old;
++}
++
++static inline bool rt_mutex_cmpxchg_release(struct rt_mutex *lock,
++					    struct task_struct *old,
++					    struct task_struct *new,
++					    unsigned long tag)
++{
++	old = (void *)((unsigned long)old | tag);
++	new = (void *)((unsigned long)new | tag);
++	return cmpxchg_release(&lock->owner, old, new) == old;
++}
+ 
+ /*
+  * Callers must hold the ->wait_lock -- which is the whole purpose as we force
+@@ -151,12 +201,19 @@ static void fixup_rt_mutex_waiters(struct rt_mutex *lock)
+  */
+ static inline void mark_rt_mutex_waiters(struct rt_mutex *lock)
+ {
+-	unsigned long owner, *p = (unsigned long *) &lock->owner;
++	unsigned long *p = (unsigned long *) &lock->owner;
++	unsigned long owner = READ_ONCE(*p);
++	unsigned long prev;
+ 
+-	do {
+-		owner = *p;
+-	} while (cmpxchg_relaxed(p, owner,
+-				 owner | RT_MUTEX_HAS_WAITERS) != owner);
++	for (;;) {
++		prev = cmpxchg_relaxed(p, owner, owner | RT_MUTEX_HAS_WAITERS);
++		if (prev == owner)
++			break;
++		owner = prev;
++	}
++
++	/* Order the successful waiter-bit RMW, not each failed attempt. */
++	smp_mb__after_atomic();
+ }
+ 
+ /*
+@@ -170,6 +227,7 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
+ 	__releases(lock->wait_lock)
+ {
+ 	struct task_struct *owner = rt_mutex_owner(lock);
++	unsigned long tag = rt_mutex_owner_tag(lock);
+ 
+ 	clear_rt_mutex_waiters(lock);
+ 	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
+@@ -197,17 +255,18 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
+ 	 *					lock(wait_lock);
+ 	 *					acquire(lock);
+ 	 */
+-	return rt_mutex_cmpxchg_release(lock, owner, NULL);
++	return rt_mutex_cmpxchg_release(lock, owner, NULL, tag);
+ }
+ 
+ #else
+-# define rt_mutex_cmpxchg_acquire(l,c,n)	(0)
+-# define rt_mutex_cmpxchg_release(l,c,n)	(0)
++# define rt_mutex_cmpxchg_acquire(l, c, n, tag)	(0)
++# define rt_mutex_cmpxchg_release(l, c, n, tag)	(0)
+ 
+ static inline void mark_rt_mutex_waiters(struct rt_mutex *lock)
+ {
+-	lock->owner = (struct task_struct *)
+-			((unsigned long)lock->owner | RT_MUTEX_HAS_WAITERS);
++	unsigned long owner = (unsigned long)READ_ONCE(lock->owner);
++
++	WRITE_ONCE(lock->owner, (struct task_struct *)(owner | RT_MUTEX_HAS_WAITERS));
+ }
+ 
+ /*
+@@ -217,7 +276,7 @@ static inline bool unlock_rt_mutex_safe(struct rt_mutex *lock,
+ 					unsigned long flags)
+ 	__releases(lock->wait_lock)
+ {
+-	lock->owner = NULL;
++	rt_mutex_clear_owner(lock);
+ 	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
+ 	return true;
+ }
+@@ -336,6 +395,7 @@ rt_mutex_dequeue_pi(struct task_struct *task, struct rt_mutex_waiter *waiter)
+ static void rt_mutex_adjust_prio(struct task_struct *p)
+ {
+ 	struct task_struct *pi_task = NULL;
++	int old_prio = p->prio;
+ 
+ 	lockdep_assert_held(&p->pi_lock);
+ 
+@@ -343,8 +403,20 @@ static void rt_mutex_adjust_prio(struct task_struct *p)
+ 		pi_task = task_top_pi_waiter(p)->task;
+ 
+ 	rt_mutex_setprio(p, pi_task);
++	if (p->prio < old_prio)
++		lock_pi_stats_inc(LOCK_PI_STAT_BOOST);
++	else if (p->prio > old_prio)
++		lock_pi_stats_inc(LOCK_PI_STAT_DEBOOST);
+ }
+ 
++#ifdef CONFIG_RWLOCK_PI_MULTI
++/* Caller holds p->pi_lock. A real RT waiter, if any, remains pi_top_task. */
++void rt_mutex_mr_recompute(struct task_struct *p)
++{
++	rt_mutex_adjust_prio(p);
++}
++#endif
++
+ /*
+  * Deadlock detection is conditional:
+  *
+@@ -459,6 +531,7 @@ static int rt_mutex_adjust_prio_chain(struct task_struct *task,
+ 	bool requeue = true;
+ 
+ 	detect_deadlock = rt_mutex_cond_detect_deadlock(orig_waiter, chwalk);
++	lock_pi_stats_inc(LOCK_PI_STAT_CHAIN_WALK);
+ 
+ 	/*
+ 	 * The (de)boosting is a step by step approach with a lot of
+@@ -706,6 +779,7 @@ static int rt_mutex_adjust_prio_chain(struct task_struct *task,
+ 	}
+ 
+ 	/* [10] Grab the next task, i.e. the owner of @lock */
++	lock_pi_stats_record_chain_depth(orig_lock ? depth + 1 : depth);
+ 	task = get_task_struct(rt_mutex_owner(lock));
+ 	raw_spin_lock(&task->pi_lock);
+ 
+@@ -1039,7 +1113,8 @@ static void mark_wakeup_next_waiter(struct wake_q_head *wake_q,
+ 	 * slow path making sure no task of lower priority than
+ 	 * the top waiter can steal this lock.
+ 	 */
+-	lock->owner = (void *) RT_MUTEX_HAS_WAITERS;
++	WRITE_ONCE(lock->owner,
++		   (void *)(RT_MUTEX_HAS_WAITERS | rt_mutex_owner_tag(lock)));
+ 
+ 	/*
+ 	 * We deboosted before waking the top waiter task such that we don't
+@@ -1064,8 +1139,8 @@ static void mark_wakeup_next_waiter(struct wake_q_head *wake_q,
+  *
+  * When invoked from rt_mutex_start_proxy_lock() waiter::task != current !
+  */
+-static void remove_waiter(struct rt_mutex *lock,
+-			  struct rt_mutex_waiter *waiter)
++static void unlink_rt_waiter(struct rt_mutex *lock,
++			     struct rt_mutex_waiter *waiter, bool grant)
+ {
+ 	bool is_top_waiter = (waiter == rt_mutex_top_waiter(lock));
+ 	struct task_struct *owner = rt_mutex_owner(lock);
+@@ -1077,6 +1152,9 @@ static void remove_waiter(struct rt_mutex *lock,
+ 	if (!waiter_task) /* never enqueued */
+ 		return;
+ 
++	if (!grant)
++		lock_pi_stats_inc(LOCK_PI_STAT_CANCEL);
++
+ 	raw_spin_lock(&waiter_task->pi_lock);
+ 	rt_mutex_dequeue(lock, waiter);
+ 	waiter_task->pi_blocked_on = NULL;
+@@ -1099,7 +1177,7 @@ static void remove_waiter(struct rt_mutex *lock,
+ 	rt_mutex_adjust_prio(owner);
+ 
+ 	/* Store the lock on which owner is blocked or NULL */
+-	next_lock = task_blocked_on_lock(owner);
++	next_lock = grant ? NULL : task_blocked_on_lock(owner);
+ 
+ 	raw_spin_unlock(&owner->pi_lock);
+ 
+@@ -1121,6 +1199,11 @@ static void remove_waiter(struct rt_mutex *lock,
+ 	raw_spin_lock_irq(&lock->wait_lock);
+ }
+ 
++static void remove_waiter(struct rt_mutex *lock, struct rt_mutex_waiter *waiter)
++{
++	unlink_rt_waiter(lock, waiter, false);
++}
++
+ /*
+  * Recheck the pi chain, in case we got a priority setting
+  *
+@@ -1152,6 +1235,9 @@ void rt_mutex_adjust_pi(struct task_struct *task)
+ void rt_mutex_init_waiter(struct rt_mutex_waiter *waiter)
+ {
+ 	debug_rt_mutex_init_waiter(waiter);
++#ifdef CONFIG_RWLOCK_PI_MULTI
++	waiter->mr_reader = false;
++#endif
+ 	RB_CLEAR_NODE(&waiter->pi_tree_entry);
+ 	RB_CLEAR_NODE(&waiter->tree_entry);
+ 	waiter->task = NULL;
+@@ -1179,19 +1265,12 @@ __rt_mutex_slowlock(struct rt_mutex *lock, int state,
+ 		if (try_to_take_rt_mutex(lock, current, waiter))
+ 			break;
+ 
+-		/*
+-		 * TASK_INTERRUPTIBLE checks for signals and
+-		 * timeout. Ignored otherwise.
+-		 */
+-		if (likely(state == TASK_INTERRUPTIBLE)) {
+-			/* Signal pending? */
+-			if (signal_pending(current))
+-				ret = -EINTR;
+-			if (timeout && !timeout->task)
+-				ret = -ETIMEDOUT;
+-			if (ret)
+-				break;
+-		}
++		if (signal_pending_state(state, current))
++			ret = -EINTR;
++		if (state == TASK_INTERRUPTIBLE && timeout && !timeout->task)
++			ret = -ETIMEDOUT;
++		if (ret)
++			break;
+ 
+ 		raw_spin_unlock_irq(&lock->wait_lock);
+ 
+@@ -1229,9 +1308,32 @@ static void rt_mutex_handle_deadlock(int res, int detect_deadlock,
+ 	}
+ }
+ 
+-/*
+- * Slow path lock function:
+- */
++/* The acquisition retry failed. The caller holds wait_lock with IRQs off. */
++static int __sched
++rt_mutex_wait_locked(struct rt_mutex *lock, int state,
++		     struct hrtimer_sleeper *timeout,
++		     enum rtmutex_chainwalk chwalk, struct rt_mutex_waiter *waiter)
++{
++	int ret;
++
++	set_current_state(state);
++	if (unlikely(timeout))
++		hrtimer_start_expires(&timeout->timer, HRTIMER_MODE_ABS);
++
++	ret = task_blocks_on_rt_mutex(lock, waiter, current, chwalk);
++	if (likely(!ret))
++		ret = __rt_mutex_slowlock(lock, state, timeout, waiter);
++
++	if (unlikely(ret)) {
++		__set_current_state(TASK_RUNNING);
++		remove_waiter(lock, waiter);
++		rt_mutex_handle_deadlock(ret, chwalk, lock, waiter);
++	}
++
++	fixup_rt_mutex_waiters(lock, true);
++	return ret;
++}
++
+ static int __sched
+ rt_mutex_slowlock(struct rt_mutex *lock, int state,
+ 		  struct hrtimer_sleeper *timeout,
+@@ -1239,7 +1341,7 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
+ {
+ 	struct rt_mutex_waiter waiter;
+ 	unsigned long flags;
+-	int ret = 0;
++	int ret;
+ 
+ 	rt_mutex_init_waiter(&waiter);
+ 
+@@ -1259,40 +1361,178 @@ rt_mutex_slowlock(struct rt_mutex *lock, int state,
+ 		return 0;
+ 	}
+ 
+-	set_current_state(state);
++	ret = rt_mutex_wait_locked(lock, state, timeout, chwalk, &waiter);
++	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
+ 
+-	/* Setup the timer, when timeout != NULL */
++	/* Remove pending timer: */
+ 	if (unlikely(timeout))
+-		hrtimer_start_expires(&timeout->timer, HRTIMER_MODE_ABS);
++		hrtimer_cancel(&timeout->timer);
+ 
+-	ret = task_blocks_on_rt_mutex(lock, &waiter, current, chwalk);
++	debug_rt_mutex_free_waiter(&waiter);
+ 
+-	if (likely(!ret))
+-		/* sleep on the mutex */
+-		ret = __rt_mutex_slowlock(lock, state, timeout, &waiter);
++	return ret;
++}
+ 
+-	if (unlikely(ret)) {
+-		__set_current_state(TASK_RUNNING);
+-		remove_waiter(lock, &waiter);
+-		rt_mutex_handle_deadlock(ret, chwalk, lock, &waiter);
++#ifdef CONFIG_RWLOCK_PI_MULTI
++/* Only MR slow readers carry a guard. Grants commit under wait_lock. */
++struct mr_reader_waiter {
++	struct rt_mutex_waiter waiter;
++	struct mr3_guard *guard;
++	bool granted;
++};
++
++/* These samples need not agree. They only shorten a bounded wait. */
++static unsigned int mr_gate_limit(struct rwlock_mr3 *l, bool reader)
++{
++	unsigned int cpus = num_online_cpus();
++	unsigned int writers = atomic_read(&l->writers);
++	unsigned int pending = 0;
++
++	if (reader && mr3_adaptive(cpus))
++		pending = READ_ONCE(l->pending);
++	return mr3_gate_budget(cpus, reader, writers, pending);
++}
++
++/*
++ * Poll only from the MR queue, outside wait_lock, with IRQs enabled.
++ * Both hints can be stale. The caller must recheck the grant and the
++ * actual queue head under wait_lock. No other waiter is inspected here.
++ * Each retry, including a miss at an owner change, spends one budget.
++ */
++static unsigned int mr_gate_poll(struct rwlock_mr3 *l,
++				 struct mr_reader_waiter *r, unsigned int left)
++{
++	bool adaptive = mr3_adaptive(num_online_cpus());
++
++	while (left && !READ_ONCE(r->granted)) {
++		if (need_resched() || rt_prio(READ_ONCE(current->prio)) ||
++		    (!(left & 31) && !single_task_running()))
++			return 0;
++		cpu_relax();
++		left--;
++		if (!(left & 15) && !rt_mutex_owner(&l->gate))
++			break;
++		if (adaptive && !(left & 63) && left) {
++			unsigned int cap = mr_gate_limit(l, r->guard != NULL);
++
++			left = mr3_gate_cap(left, cap);
++		}
+ 	}
++	return left;
++}
+ 
+-	/*
+-	 * try_to_take_rt_mutex() sets the waiter bit
+-	 * unconditionally. We might have to fix that up.
+-	 */
+-	fixup_rt_mutex_waiters(lock);
++/*
++ * NULL guard denotes a writer and cannot be granted as a reader.
++ * True means gate ownership. False means registration by a leader.
++ */
++bool __sched rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard)
++{
++	struct mr_reader_waiter r = { .guard = guard };
++	struct rt_mutex_waiter *w = &r.waiter;
++	struct rwlock_mr3 *l = container_of(lock, struct rwlock_mr3, gate);
++	unsigned int left = MR3_GATE_RETRIES;
++	int ret;
+ 
+-	raw_spin_unlock_irqrestore(&lock->wait_lock, flags);
++	might_sleep();
++	mutex_acquire(&lock->dep_map, 0, 0, _RET_IP_);
++	if (rt_mutex_cmpxchg_acquire(lock, NULL, current, 0))
++		return true;
+ 
+-	/* Remove pending timer: */
+-	if (unlikely(timeout))
+-		hrtimer_cancel(&timeout->timer);
++	rt_mutex_init_waiter(w);
++	raw_spin_lock_irq(&lock->wait_lock);
++	if (!try_to_take_rt_mutex(lock, current, NULL)) {
++		set_current_state(TASK_UNINTERRUPTIBLE);
++		ret = task_blocks_on_rt_mutex(lock, w, current, RT_MUTEX_MIN_CHAINWALK);
++		if (unlikely(ret)) {
++			__set_current_state(TASK_RUNNING);
++			remove_waiter(lock, w);
++			rt_mutex_handle_deadlock(ret, RT_MUTEX_MIN_CHAINWALK, lock, w);
++			fixup_rt_mutex_waiters(lock, true);
++			raw_spin_unlock_irq(&lock->wait_lock);
++			debug_rt_mutex_free_waiter(w);
++			mutex_release(&lock->dep_map, _RET_IP_);
++			rt_mutex_lock(lock);
++			return true;
++		}
++		/* Chain walk may drop wait_lock. Publish the type only now. */
++		w->mr_reader = guard != NULL;
++		while (!r.granted && !try_to_take_rt_mutex(lock, current, w)) {
++			/*
++			 * Stay runnable while polling. A wake can be a no-op
++			 * here. Before sleeping we always set the sleep state
++			 * and retry under wait_lock, so no grant can be lost.
++			 *
++			 * Skip polling when announced writers plus the
++			 * holder could occupy all CPUs. The count is a
++			 * hint and has no role in granting the gate.
++			 */
++			if (left) {
++				unsigned int cap = mr_gate_limit(l, guard != NULL);
++
++				left = mr3_gate_cap(left, cap);
++			}
++			if (left && single_task_running() &&
++			    !rt_prio(READ_ONCE(current->prio))) {
++				__set_current_state(TASK_RUNNING);
++				raw_spin_unlock_irq(&lock->wait_lock);
++				left = mr_gate_poll(l, &r, left);
++			} else {
++				left = 0;
++				raw_spin_unlock_irq(&lock->wait_lock);
++				debug_rt_mutex_print_deadlock(w);
++				schedule();
++			}
++			raw_spin_lock_irq(&lock->wait_lock);
++			set_current_state(TASK_UNINTERRUPTIBLE);
++		}
++		__set_current_state(TASK_RUNNING);
++		if (!r.granted)
++			fixup_rt_mutex_waiters(lock, true);
++	}
++	raw_spin_unlock_irq(&lock->wait_lock);
++	debug_rt_mutex_free_waiter(w);
++	if (r.granted)
++		mutex_release(&lock->dep_map, _RET_IP_);
++	return !r.granted;
++}
+ 
+-	debug_rt_mutex_free_waiter(&waiter);
++/* Gate held and open. Never skip a waiter or walk past a writer. */
++unsigned int rt_mutex_mr_grant(struct rwlock_mr3 *l, unsigned int limit)
++{
++	struct rt_mutex *lock = &l->gate;
++	DEFINE_WAKE_Q(wake_q);
++	unsigned int n = 0;
+ 
+-	return ret;
++	if (!limit || !((unsigned long)READ_ONCE(lock->owner) & RT_MUTEX_HAS_WAITERS))
++		return 0;
++
++	raw_spin_lock_irq(&lock->wait_lock);
++	if (WARN_ON_ONCE(rt_mutex_owner(lock) != current)) {
++		raw_spin_unlock_irq(&lock->wait_lock);
++		return 0;
++	}
++	while (n < limit) {
++		struct rt_mutex_waiter *w = rt_mutex_top_waiter(lock);
++		struct mr_reader_waiter *r;
++
++		if (!w || !w->mr_reader || rt_prio(w->prio) ||
++		    rt_prio(READ_ONCE(w->task->prio)) || rt_prio(current->prio))
++			break;
++		r = container_of(w, struct mr_reader_waiter, waiter);
++		if (!mr3_register_peer(l, r->guard, w->task))
++			break;
++		unlink_rt_waiter(lock, w, true);
++		WRITE_ONCE(r->granted, true);
++		wake_q_add(&wake_q, w->task);
++		n++;
++	}
++	if (n)
++		fixup_rt_mutex_waiters(lock, false);
++	raw_spin_unlock_irq(&lock->wait_lock);
++	wake_up_q(&wake_q);
++	return n;
+ }
++#endif
+ 
+ static inline int __rt_mutex_slowtrylock(struct rt_mutex *lock)
+ {
+@@ -1302,7 +1542,7 @@ static inline int __rt_mutex_slowtrylock(struct rt_mutex *lock)
+ 	 * try_to_take_rt_mutex() sets the lock waiters bit
+ 	 * unconditionally. Clean this up.
+ 	 */
+-	fixup_rt_mutex_waiters(lock);
++	fixup_rt_mutex_waiters(lock, true);
+ 
+ 	return ret;
+ }
+@@ -1409,12 +1649,12 @@ static bool __sched rt_mutex_slowunlock(struct rt_mutex *lock,
+  * architecture does not support cmpxchg or when debugging is enabled.
+  */
+ static inline int
+-rt_mutex_fastlock(struct rt_mutex *lock, int state,
++rt_mutex_fastlock(struct rt_mutex *lock, int state, unsigned long tag,
+ 		  int (*slowfn)(struct rt_mutex *lock, int state,
+ 				struct hrtimer_sleeper *timeout,
+ 				enum rtmutex_chainwalk chwalk))
+ {
+-	if (likely(rt_mutex_cmpxchg_acquire(lock, NULL, current)))
++	if (likely(rt_mutex_cmpxchg_acquire(lock, NULL, current, tag)))
+ 		return 0;
+ 
+ 	return slowfn(lock, state, NULL, RT_MUTEX_MIN_CHAINWALK);
+@@ -1429,17 +1669,17 @@ rt_mutex_timed_fastlock(struct rt_mutex *lock, int state,
+ 				      enum rtmutex_chainwalk chwalk))
+ {
+ 	if (chwalk == RT_MUTEX_MIN_CHAINWALK &&
+-	    likely(rt_mutex_cmpxchg_acquire(lock, NULL, current)))
++	    likely(rt_mutex_cmpxchg_acquire(lock, NULL, current, 0)))
+ 		return 0;
+ 
+ 	return slowfn(lock, state, timeout, chwalk);
+ }
+ 
+ static inline int
+-rt_mutex_fasttrylock(struct rt_mutex *lock,
++rt_mutex_fasttrylock(struct rt_mutex *lock, unsigned long tag,
+ 		     int (*slowfn)(struct rt_mutex *lock))
+ {
+-	if (likely(rt_mutex_cmpxchg_acquire(lock, NULL, current)))
++	if (likely(rt_mutex_cmpxchg_acquire(lock, NULL, current, tag)))
+ 		return 1;
+ 
+ 	return slowfn(lock);
+@@ -1457,25 +1697,78 @@ void rt_mutex_postunlock(struct wake_q_head *wake_q)
+ }
+ 
+ static inline void
+-rt_mutex_fastunlock(struct rt_mutex *lock,
++rt_mutex_fastunlock(struct rt_mutex *lock, unsigned long tag,
+ 		    bool (*slowfn)(struct rt_mutex *lock,
+ 				   struct wake_q_head *wqh))
+ {
+ 	DEFINE_WAKE_Q(wake_q);
+ 
+-	if (likely(rt_mutex_cmpxchg_release(lock, current, NULL)))
++	if (likely(rt_mutex_cmpxchg_release(lock, current, NULL, tag)))
+ 		return;
+ 
+ 	if (slowfn(lock, &wake_q))
+ 		rt_mutex_postunlock(&wake_q);
+ }
+ 
++#if defined(CONFIG_RWSEM_PI) || defined(CONFIG_RWLOCK_PI)
++/* Caller retains wait_lock to publish its read count before releasing the gate. */
++int __sched rt_mutex_lock_locked_nolockdep(struct rt_mutex *lock, int state)
++{
++	struct rt_mutex_waiter waiter;
++	int ret;
++
++	lockdep_assert_held(&lock->wait_lock);
++	lockdep_assert_irqs_disabled();
++	if (try_to_take_rt_mutex(lock, current, NULL))
++		return 0;
++
++	rt_mutex_init_waiter(&waiter);
++	ret = rt_mutex_wait_locked(lock, state, NULL, RT_MUTEX_MIN_CHAINWALK,
++				   &waiter);
++	debug_rt_mutex_free_waiter(&waiter);
++	return ret;
++}
++#endif
++
++#if RT_MUTEX_PI_TAG
++/* Lockdep is recorded on the enclosing mutex or rwsem. */
++int __sched rt_mutex_lock_nolockdep(struct rt_mutex *lock, int state)
++{
++	return rt_mutex_fastlock(lock, state, RT_MUTEX_PI_TAG, rt_mutex_slowlock);
++}
++
++int __sched rt_mutex_trylock_nolockdep(struct rt_mutex *lock)
++{
++	if (WARN_ON_ONCE(in_irq() || in_nmi() || in_serving_softirq()))
++		return 0;
++
++	return rt_mutex_fasttrylock(lock, RT_MUTEX_PI_TAG, rt_mutex_slowtrylock);
++}
++
++/* Keep the wake queue and its stack frame out of uncontended unlocks. */
++static noinline void __sched rt_mutex_unlock_pi_slowpath(struct rt_mutex *lock)
++{
++	DEFINE_WAKE_Q(wake_q);
++
++	if (rt_mutex_slowunlock(lock, &wake_q))
++		rt_mutex_postunlock(&wake_q);
++}
++
++void __sched rt_mutex_unlock_nolockdep(struct rt_mutex *lock)
++{
++	if (likely(rt_mutex_cmpxchg_release(lock, current, NULL, RT_MUTEX_PI_TAG)))
++		return;
++
++	rt_mutex_unlock_pi_slowpath(lock);
++}
++#endif
++
+ static inline void __rt_mutex_lock(struct rt_mutex *lock, unsigned int subclass)
+ {
+ 	might_sleep();
+ 
+ 	mutex_acquire(&lock->dep_map, subclass, 0, _RET_IP_);
+-	rt_mutex_fastlock(lock, TASK_UNINTERRUPTIBLE, rt_mutex_slowlock);
++	rt_mutex_fastlock(lock, TASK_UNINTERRUPTIBLE, 0, rt_mutex_slowlock);
+ }
+ 
+ #ifdef CONFIG_DEBUG_LOCK_ALLOC
+@@ -1521,7 +1814,7 @@ int __sched rt_mutex_lock_interruptible(struct rt_mutex *lock)
+ 	might_sleep();
+ 
+ 	mutex_acquire(&lock->dep_map, 0, 0, _RET_IP_);
+-	ret = rt_mutex_fastlock(lock, TASK_INTERRUPTIBLE, rt_mutex_slowlock);
++	ret = rt_mutex_fastlock(lock, TASK_INTERRUPTIBLE, 0, rt_mutex_slowlock);
+ 	if (ret)
+ 		mutex_release(&lock->dep_map, _RET_IP_);
+ 
+@@ -1591,7 +1884,7 @@ int __sched rt_mutex_trylock(struct rt_mutex *lock)
+ 	if (WARN_ON_ONCE(in_irq() || in_nmi() || in_serving_softirq()))
+ 		return 0;
+ 
+-	ret = rt_mutex_fasttrylock(lock, rt_mutex_slowtrylock);
++	ret = rt_mutex_fasttrylock(lock, 0, rt_mutex_slowtrylock);
+ 	if (ret)
+ 		mutex_acquire(&lock->dep_map, 0, 1, _RET_IP_);
+ 
+@@ -1607,7 +1900,7 @@ EXPORT_SYMBOL_GPL(rt_mutex_trylock);
+ void __sched rt_mutex_unlock(struct rt_mutex *lock)
+ {
+ 	mutex_release(&lock->dep_map, _RET_IP_);
+-	rt_mutex_fastunlock(lock, rt_mutex_slowunlock);
++	rt_mutex_fastunlock(lock, 0, rt_mutex_slowunlock);
+ }
+ EXPORT_SYMBOL_GPL(rt_mutex_unlock);
+ 
+@@ -1623,7 +1916,7 @@ bool __sched __rt_mutex_futex_unlock(struct rt_mutex *lock,
+ 	debug_rt_mutex_unlock(lock);
+ 
+ 	if (!rt_mutex_has_waiters(lock)) {
+-		lock->owner = NULL;
++		WRITE_ONCE(lock->owner, NULL);
+ 		return false; /* done */
+ 	}
+ 
+@@ -1727,7 +2020,7 @@ void rt_mutex_init_proxy_locked(struct rt_mutex *lock,
+ void rt_mutex_proxy_unlock(struct rt_mutex *lock)
+ {
+ 	debug_rt_mutex_proxy_unlock(lock);
+-	rt_mutex_set_owner(lock, NULL);
++	rt_mutex_clear_owner(lock);
+ }
+ 
+ /**
+@@ -1864,7 +2157,7 @@ int rt_mutex_wait_proxy_lock(struct rt_mutex *lock,
+ 	 * try_to_take_rt_mutex() sets the waiter bit unconditionally. We might
+ 	 * have to fix that up.
+ 	 */
+-	fixup_rt_mutex_waiters(lock);
++	fixup_rt_mutex_waiters(lock, true);
+ 	raw_spin_unlock_irq(&lock->wait_lock);
+ 
+ 	return ret;
+@@ -1920,7 +2213,7 @@ bool rt_mutex_cleanup_proxy_lock(struct rt_mutex *lock,
+ 	 * try_to_take_rt_mutex() sets the waiter bit unconditionally. We might
+ 	 * have to fix that up.
+ 	 */
+-	fixup_rt_mutex_waiters(lock);
++	fixup_rt_mutex_waiters(lock, false);
+ 
+ 	raw_spin_unlock_irq(&lock->wait_lock);
+ 
+diff --git a/kernel/locking/rtmutex_common.h b/kernel/locking/rtmutex_common.h
+index ca6fb4890..dbc75aa7a 100644
+--- a/kernel/locking/rtmutex_common.h
++++ b/kernel/locking/rtmutex_common.h
+@@ -35,9 +35,24 @@ struct rt_mutex_waiter {
+ 	struct rt_mutex		*deadlock_lock;
+ #endif
+ 	int prio;
++#ifdef CONFIG_RWLOCK_PI_MULTI
++	bool mr_reader;
++#endif
+ 	u64 deadline;
+ };
+ 
++#ifdef CONFIG_RWLOCK_PI_MULTI
++#include "rwlock_mr3_poll.h"
++
++struct mr3_guard;
++struct rwlock_mr3;
++
++bool rt_mutex_mr_enter(struct rt_mutex *lock, struct mr3_guard *guard);
++unsigned int rt_mutex_mr_grant(struct rwlock_mr3 *l, unsigned int limit);
++bool mr3_register_peer(struct rwlock_mr3 *l, struct mr3_guard *guard,
++		       struct task_struct *task);
++#endif
++
+ /*
+  * Various helpers to access the waiters-tree:
+  */
+@@ -101,15 +116,14 @@ task_top_pi_waiter(struct task_struct *p)
+ #endif
+ 
+ /*
+- * lock->owner state tracking:
++ * lock->owner state tracking (RT_MUTEX_HAS_WAITERS is defined in rtmutex.h):
+  */
+-#define RT_MUTEX_HAS_WAITERS	1UL
+ 
+ static inline struct task_struct *rt_mutex_owner(struct rt_mutex *lock)
+ {
+ 	unsigned long owner = (unsigned long) READ_ONCE(lock->owner);
+ 
+-	return (struct task_struct *) (owner & ~RT_MUTEX_HAS_WAITERS);
++	return (struct task_struct *)(owner & ~(RT_MUTEX_HAS_WAITERS | RT_MUTEX_PI_TAG));
+ }
+ 
+ /*
+@@ -127,6 +141,16 @@ enum rtmutex_chainwalk {
+ 	RT_MUTEX_FULL_CHAINWALK,
+ };
+ 
++/* Lockdep accounts for the enclosing mutex or rwsem, not the backend. */
++#if RT_MUTEX_PI_TAG
++int rt_mutex_lock_nolockdep(struct rt_mutex *lock, int state);
++int rt_mutex_trylock_nolockdep(struct rt_mutex *lock);
++void rt_mutex_unlock_nolockdep(struct rt_mutex *lock);
++#endif
++#if defined(CONFIG_RWSEM_PI) || defined(CONFIG_RWLOCK_PI)
++int rt_mutex_lock_locked_nolockdep(struct rt_mutex *lock, int state);
++#endif
++
+ /*
+  * PI-futex support (proxy locking functions, etc.):
+  */
+@@ -134,6 +158,9 @@ extern struct task_struct *rt_mutex_next_owner(struct rt_mutex *lock);
+ extern void rt_mutex_init_proxy_locked(struct rt_mutex *lock,
+ 				       struct task_struct *proxy_owner);
+ extern void rt_mutex_proxy_unlock(struct rt_mutex *lock);
++#ifdef CONFIG_RWLOCK_PI_MULTI
++void rt_mutex_mr_recompute(struct task_struct *p);
++#endif
+ extern void rt_mutex_init_waiter(struct rt_mutex_waiter *waiter);
+ extern int __rt_mutex_start_proxy_lock(struct rt_mutex *lock,
+ 				     struct rt_mutex_waiter *waiter,
+diff --git a/kernel/locking/rwbase_pi.c b/kernel/locking/rwbase_pi.c
+new file mode 100644
+index 000000000..211488a15
+--- /dev/null
++++ b/kernel/locking/rwbase_pi.c
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/lock_pi_stats.h>
++#include <linux/sched.h>
++#include <linux/sched/debug.h>
++#include <linux/sched/signal.h>
++#include <linux/sched/wake_q.h>
++#include "rtmutex_common.h"
++#include "rwbase_pi.h"
++
++bool rwbase_pi_read_trylock(atomic_t *readers, struct rt_mutex *gate)
++{
++	int count = atomic_read(readers);
++
++	while (count < 0) {
++		if (likely(atomic_try_cmpxchg_acquire(readers, &count,
++						     count + 1)))
++			return true;
++	}
++	return false;
++}
++
++static noinline int __sched rwbase_pi_read_slowlock(atomic_t *readers, struct rt_mutex *gate,
++						   int state)
++{
++	int ret;
++
++	raw_spin_lock_irq(&gate->wait_lock);
++	ret = rt_mutex_lock_locked_nolockdep(gate, state);
++	if (!ret)
++		atomic_inc(readers);
++	raw_spin_unlock_irq(&gate->wait_lock);
++	if (!ret)
++		rt_mutex_unlock_nolockdep(gate);
++	return ret;
++}
++
++int __sched rwbase_pi_read_lock(atomic_t *readers, struct rt_mutex *gate, int state)
++{
++	if (likely(rwbase_pi_read_trylock(readers, gate)))
++		return 0;
++	return rwbase_pi_read_slowlock(readers, gate, state);
++}
++
++static noinline void rwbase_pi_wake_writer(atomic_t *readers, struct rt_mutex *gate)
++{
++	unsigned long flags;
++	DEFINE_WAKE_Q(wake_q);
++
++	raw_spin_lock_irqsave(&gate->wait_lock, flags);
++	/* A writer may have already finished the drain or rolled it back. */
++	if (!atomic_read(readers))
++		wake_q_add(&wake_q, rt_mutex_owner(gate));
++	raw_spin_unlock_irqrestore(&gate->wait_lock, flags);
++	wake_up_q(&wake_q);
++}
++
++void rwbase_pi_read_unlock(atomic_t *readers, struct rt_mutex *gate)
++{
++	/* Publish this reader's critical section, including the last exit. */
++	if (unlikely(atomic_dec_and_test(readers)))
++		rwbase_pi_wake_writer(readers, gate);
++}
++
++static bool rwbase_pi_finish_drain(atomic_t *readers)
++{
++	if (atomic_read_acquire(readers))
++		return false;
++	atomic_set(readers, RWBASE_PI_WRITER_BIAS);
++	return true;
++}
++
++static void rwbase_pi_reopen(atomic_t *readers, int delta)
++{
++	/*
++	 * Preserve concurrent exits and publish through intervening reader
++	 * RMWs: a fast reader's acquire need not read directly from reopen.
++	 */
++	atomic_add_return(delta, readers);
++}
++
++static __always_inline int
++__rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state,
++		       struct task_struct __rcu **drainer)
++{
++	bool drained = false;
++	int ret;
++
++	ret = rt_mutex_lock_nolockdep(gate, state);
++	if (ret)
++		return ret;
++
++	raw_spin_lock_irq(&gate->wait_lock);
++	(void)atomic_sub_return(RWBASE_PI_READER_BIAS, readers);
++	for (;;) {
++		set_current_state(state);
++		if (rwbase_pi_finish_drain(readers)) {
++			if (drainer)
++				RCU_INIT_POINTER(*drainer, NULL);
++			__set_current_state(TASK_RUNNING);
++			raw_spin_unlock_irq(&gate->wait_lock);
++			return 0;
++		}
++		if (signal_pending_state(state, current))
++			break;
++		if (!drained) {
++			lock_pi_stats_inc(LOCK_PI_STAT_RW_DRAIN);
++			drained = true;
++		}
++		if (drainer)
++			rcu_assign_pointer(*drainer, current);
++		raw_spin_unlock_irq(&gate->wait_lock);
++		schedule();
++		raw_spin_lock_irq(&gate->wait_lock);
++	}
++	if (drainer)
++		RCU_INIT_POINTER(*drainer, NULL);
++	__set_current_state(TASK_RUNNING);
++	rwbase_pi_reopen(readers, RWBASE_PI_READER_BIAS);
++	raw_spin_unlock_irq(&gate->wait_lock);
++	rt_mutex_unlock_nolockdep(gate);
++	return -EINTR;
++}
++
++int __sched rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state)
++{
++	return __rwbase_pi_write_lock(readers, gate, state, NULL);
++}
++
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++int __sched rwbase_pi_write_lock_boost(atomic_t *readers, struct rt_mutex *gate,
++				      int state, struct task_struct __rcu **drainer)
++{
++	return __rwbase_pi_write_lock(readers, gate, state, drainer);
++}
++#endif
++
++bool rwbase_pi_write_trylock(atomic_t *readers, struct rt_mutex *gate)
++{
++	unsigned long flags;
++	bool locked;
++
++	if (!rt_mutex_trylock_nolockdep(gate))
++		return false;
++	raw_spin_lock_irqsave(&gate->wait_lock, flags);
++	(void)atomic_sub_return(RWBASE_PI_READER_BIAS, readers);
++	locked = rwbase_pi_finish_drain(readers);
++	if (!locked)
++		rwbase_pi_reopen(readers, RWBASE_PI_READER_BIAS);
++	raw_spin_unlock_irqrestore(&gate->wait_lock, flags);
++	if (!locked)
++		rt_mutex_unlock_nolockdep(gate);
++	return locked;
++}
++
++void rwbase_pi_write_release(atomic_t *readers, struct rt_mutex *gate, bool downgrade)
++{
++	unsigned long flags;
++	int delta = (int)((unsigned int)RWBASE_PI_READER_BIAS -
++			  RWBASE_PI_WRITER_BIAS + downgrade);
++
++	raw_spin_lock_irqsave(&gate->wait_lock, flags);
++	rwbase_pi_reopen(readers, delta);
++	raw_spin_unlock_irqrestore(&gate->wait_lock, flags);
++	rt_mutex_unlock_nolockdep(gate);
++}
+diff --git a/kernel/locking/rwbase_pi.h b/kernel/locking/rwbase_pi.h
+new file mode 100644
+index 000000000..252d88311
+--- /dev/null
++++ b/kernel/locking/rwbase_pi.h
+@@ -0,0 +1,18 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _KERNEL_LOCKING_RWBASE_PI_H
++#define _KERNEL_LOCKING_RWBASE_PI_H
++#include <linux/atomic.h>
++#include <linux/rtmutex.h>
++#define RWBASE_PI_READER_BIAS (-2147483647 - 1)
++#define RWBASE_PI_WRITER_BIAS (1 << 30)
++bool rwbase_pi_read_trylock(atomic_t *readers, struct rt_mutex *gate);
++int rwbase_pi_read_lock(atomic_t *readers, struct rt_mutex *gate, int state);
++void rwbase_pi_read_unlock(atomic_t *readers, struct rt_mutex *gate);
++int rwbase_pi_write_lock(atomic_t *readers, struct rt_mutex *gate, int state);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++int rwbase_pi_write_lock_boost(atomic_t *readers, struct rt_mutex *gate,
++			      int state, struct task_struct __rcu **drainer);
++#endif
++bool rwbase_pi_write_trylock(atomic_t *readers, struct rt_mutex *gate);
++void rwbase_pi_write_release(atomic_t *readers, struct rt_mutex *gate, bool downgrade);
++#endif
+diff --git a/kernel/locking/rwlock_mr3.c b/kernel/locking/rwlock_mr3.c
+new file mode 100644
+index 000000000..0f174947f
+--- /dev/null
++++ b/kernel/locking/rwlock_mr3.c
+@@ -0,0 +1,663 @@
++// SPDX-License-Identifier: GPL-2.0
++/* Per-CPU hashed registry. Only first touches update the shared bitmap. */
++#include <linux/module.h>
++#include <linux/init.h>
++#include <linux/irq_work.h>
++#include <linux/hash.h>
++#include <linux/percpu.h>
++#include <linux/rwlock_mr3.h>
++#include <linux/sched/rt.h>
++#include <linux/sched/stat.h>
++#include <linux/sched/task.h>
++#include <linux/sched/debug.h>
++#include "rtmutex_common.h"
++#include "rwlock_mr_common.h"
++
++#define MR3_BITS 3
++#define MR3_BATCH 8
++/* Before enqueue a reader can still join an open read phase. */
++#define MR3_READ_RETRIES 16
++#define MR3_SOLO_RETRIES 128
++#define MR3_GRANT_LIMIT 8
++#define MR3_WRITE_RETRIES 256
++
++struct mr3_bucket {
++	raw_spinlock_t guard;
++	struct list_head readers;
++	unsigned long bit;	/* immutable CPU hint, in bucket padding */
++	unsigned int cpu;
++} ____cacheline_aligned_in_smp;
++
++struct mr3_table {
++	struct mr3_bucket buckets[1 << MR3_BITS];
++};
++
++static DEFINE_PER_CPU_ALIGNED(struct mr3_table, mr3_tables);
++
++static int __init mr3_setup(void)
++{
++	int cpu, i;
++
++	for_each_possible_cpu(cpu) {
++		struct mr3_table *t = per_cpu_ptr(&mr3_tables, cpu);
++
++		for (i = 0; i < ARRAY_SIZE(t->buckets); i++) {
++			raw_spin_lock_init(&t->buckets[i].guard);
++			INIT_LIST_HEAD(&t->buckets[i].readers);
++			t->buckets[i].bit = BIT(cpu % MR3_SLOTS);
++			t->buckets[i].cpu = cpu;
++		}
++	}
++	return 0;
++}
++early_initcall(mr3_setup);
++
++unsigned int mr3_registry_bytes(void)
++{
++	return sizeof(struct mr3_table);
++}
++EXPORT_SYMBOL_GPL(mr3_registry_bytes);
++
++void mr3_init(struct rwlock_mr3 *l)
++{
++	rt_mutex_init(&l->gate);
++	atomic_set(&l->writers, 0);
++	l->pending = 0;
++	atomic_long_set(&l->admission, 0);
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	l->visits = 0;
++#endif
++}
++EXPORT_SYMBOL_GPL(mr3_init);
++
++static struct mr3_bucket *mr3_bucket_at(struct rwlock_mr3 *l, int cpu)
++{
++	return &per_cpu_ptr(&mr3_tables, cpu)->buckets[hash_ptr(l, MR3_BITS)];
++}
++
++/*
++ * One word combines the closed flag with conservative CPU hints.
++ * First touch must serialize with the writer's xchg. A separate test
++ * and set would let a writer miss an in-flight registration.
++ *
++ * Once set, a bit is sticky until a successful writer. A reader seeing
++ * it under the bucket lock can skip the RMW: a closing writer must take
++ * that bucket before entering its critical section. Reopen on failure
++ * restores the whole snapshot, including buckets not yet examined.
++ */
++static __always_inline bool mr3_publish(struct rwlock_mr3 *l, unsigned long bit)
++{
++	unsigned long flags = atomic_long_read_acquire(&l->admission);
++
++	if (unlikely(flags & MR3_CLOSED))
++		return false;
++	if (likely(flags & bit))
++		return true;
++
++	/*
++	 * A losing OR may mark a closed word. It cannot admit a reader.
++	 * Reopen overwrites such marks; the real snapshot lives on stack.
++	 */
++	flags = atomic_long_fetch_or_acquire(bit, &l->admission);
++	return !(flags & MR3_CLOSED);
++}
++
++static __always_inline void mr3_link_reader(struct rwlock_mr3 *l,
++					    struct mr3_guard *g,
++					    struct mr3_bucket *b,
++					    struct task_struct *task)
++{
++	g->owner = task;
++	g->link.lock = l;
++	g->source.bucket_cpu = b->cpu;
++	g->drain = NULL;
++	list_add(&g->link.list, &b->readers);
++}
++
++/* Register on the leader's bucket. Never wait on a busy bucket with
++ * the rt_mutex queue locked. The follower uses the stored bucket CPU.
++ */
++bool mr3_register_peer(struct rwlock_mr3 *l, struct mr3_guard *g,
++		       struct task_struct *task)
++{
++	struct mr3_bucket *b = mr3_bucket_at(l, raw_smp_processor_id());
++	bool ok;
++
++	lockdep_assert_held(&l->gate.wait_lock);
++	if (!raw_spin_trylock(&b->guard))
++		return false;
++	ok = mr3_publish(l, b->bit);
++	if (ok)
++		mr3_link_reader(l, g, b, task);
++	raw_spin_unlock(&b->guard);
++	return ok;
++}
++
++static __always_inline bool mr3_admit(struct rwlock_mr3 *l,
++				      struct mr3_guard *g, bool gate)
++{
++	struct mr3_bucket *b;
++	bool ok;
++
++	/*
++	 * CPU selection is a locality hint, not a pin. Every possible
++	 * CPU's static buckets survive hotplug and allow remote access.
++	 * Migration before locking is safe: publish the selected bucket's
++	 * bit, and keep that same bucket until unlock.
++	 */
++	b = &raw_cpu_ptr(&mr3_tables)->buckets[hash_ptr(l, MR3_BITS)];
++	raw_spin_lock(&b->guard);
++	/*
++	 * A reader handing the gate to another reader must not force
++	 * unrelated readers to queue too. Defer to the PI queue only for
++	 * announced writers. A reader already awarded the gate can proceed.
++	 *
++	 * This counter is a fairness hint, never exclusion. A racing
++	 * announcement can be missed. Even then mr3_publish() serializes
++	 * admission with the writer's close under the bucket protocol.
++	 */
++	ok = (gate || !atomic_read(&l->writers)) && mr3_publish(l, b->bit);
++	BUG_ON(gate && !ok);
++	if (ok)
++		mr3_link_reader(l, g, b, current);
++	raw_spin_unlock(&b->guard);
++	return ok;
++}
++
++/*
++ * No bucket lock is held while polling. Check effective priority and
++ * rescheduling on every pass. Periodically stop for a sleeping owner,
++ * including a writer parked in drain. The sample is only a hint: RCU
++ * protects the task and we never keep its address across iterations.
++ * With two announced writers, prefer joining the PI queue right away.
++ */
++static __always_inline bool mr3_retry(struct rwlock_mr3 *l, unsigned int left)
++{
++#ifdef CONFIG_SMP
++	if (!left || need_resched() || rt_prio(READ_ONCE(current->prio)))
++		return false;
++	if (!(left & 15)) {
++		struct task_struct *owner;
++		bool running;
++
++		rcu_read_lock();
++		owner = rt_mutex_owner(&l->gate);
++		running = !owner || READ_ONCE(owner->on_cpu);
++		rcu_read_unlock();
++		if (!running)
++			return false;
++	}
++	return true;
++#else
++	return false;
++#endif
++}
++
++static bool mr3_retry_read(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	unsigned int cpus = num_online_cpus();
++	unsigned int i;
++
++	if (cpus < 2 || atomic_read(&l->writers))
++		return false;
++	/* Never extend a wait behind an announced writer. The bucket
++	 * admission check remains authoritative after each open sample.
++	 * During drain, join the PI queue sooner for the batch wake.
++	 */
++	i = MR3_READ_RETRIES;
++	if (cpus <= MR3_SMALL_CPUS && single_task_running() &&
++	    (cpus == 2 || !READ_ONCE(l->pending)))
++		i = MR3_SOLO_RETRIES;
++	for (; mr3_retry(l, i); i--) {
++		if (i > MR3_READ_RETRIES && !(i & 15) && !single_task_running())
++			break;
++		if (atomic_read(&l->writers))
++			break;
++		if (!mr3_closed(l) && mr3_admit(l, g, false))
++			return true;
++		cpu_relax();
++	}
++	return false;
++}
++
++/* Share the infrequent gate path without duplicating it in each caller. */
++static noinline int mr3_read_slow(struct rwlock_mr3 *l, struct mr3_guard *g,
++				 bool interruptible)
++{
++	int ret;
++
++	if (!interruptible && mr3_retry_read(l, g))
++		return 0;
++	if (interruptible) {
++		ret = rt_mutex_lock_interruptible(&l->gate);
++		if (ret)
++			return ret;
++	} else if (rt_prio(READ_ONCE(current->prio))) {
++		rt_mutex_lock(&l->gate);
++	} else if (!rt_mutex_mr_enter(&l->gate, g)) {
++		return 0;
++	}
++	mr3_admit(l, g, true);
++	if (!interruptible && !rt_prio(READ_ONCE(current->prio)))
++		rt_mutex_mr_grant(l, MR3_GRANT_LIMIT - 1);
++	rt_mutex_unlock(&l->gate);
++	return 0;
++}
++
++void mr3_read_lock(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	mr_context();
++	if (unlikely(!mr3_admit(l, g, false)))
++		mr3_read_slow(l, g, false);
++}
++EXPORT_SYMBOL_GPL(mr3_read_lock);
++
++int mr3_read_lock_interruptible(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	mr_context();
++	if (likely(mr3_admit(l, g, false)))
++		return 0;
++	return mr3_read_slow(l, g, true);
++}
++EXPORT_SYMBOL_GPL(mr3_read_lock_interruptible);
++
++int mr3_read_trylock(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	mr_context();
++	return mr3_admit(l, g, false);
++}
++EXPORT_SYMBOL_GPL(mr3_read_trylock);
++
++/*
++ * Only enrolled readers hold a pointer to the gate owner's stack queue.
++ * Under the bucket lock, drop the pointer before decrementing pending.
++ * The writer synchronizes with the last wake under q->lock. Do not touch
++ * the queue or the lock object after releasing q->lock.
++ */
++static void mr3_unenroll(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	wait_queue_head_t *q = g->drain;
++
++	g->drain = NULL;
++	spin_lock(&q->lock);
++	BUG_ON(!l->pending);
++	WRITE_ONCE(l->pending, l->pending - 1);
++	if (!l->pending)
++		wake_up_locked(q);
++	spin_unlock(&q->lock);
++}
++
++void mr3_read_unlock(struct rwlock_mr3 *l, struct mr3_guard *g)
++{
++	struct mr3_bucket *b;
++
++	if (WARN_ON_ONCE(mr_bad_context() || g->owner != current ||
++			 g->link.lock != l || g->source.bucket_cpu >= nr_cpu_ids))
++		return;
++	b = mr3_bucket_at(l, g->source.bucket_cpu);
++	raw_spin_lock(&b->guard);
++	list_del(&g->link.list);
++	if (unlikely(g->drain)) {
++		local_irq_disable();
++		mr_set(current, &g->source, MAX_PRIO);
++		mr3_unenroll(l, g);
++		local_irq_enable();
++	}
++	g->owner = NULL;
++	raw_spin_unlock(&b->guard);
++}
++EXPORT_SYMBOL_GPL(mr3_read_unlock);
++
++enum mr3_op { MR3_UPDATE, MR3_CANCEL, MR3_PROBE };
++
++/*
++ * A stack cursor survives while the bucket is dropped for chain walks.
++ * It is not a guard (lock == NULL). Other locks may insert at the head
++ * or delete anywhere; no pointer to an unpinned reader escapes the bucket.
++ * Process at most MR3_BATCH real records per pass, skipping other cursors.
++ */
++static bool mr3_visit(struct rwlock_mr3 *l, struct mr3_bucket *b,
++		      int prio, enum mr3_op op, wait_queue_head_t *q)
++{
++	struct mr3_link cursor = { .lock = NULL };
++	struct task_struct *targets[MR3_BATCH];
++	bool done, found = false;
++
++	/* The empty case still synchronizes with admission and release.
++	 * There is no PI work or IRQ-side user of the bucket itself.
++	 */
++	raw_spin_lock(&b->guard);
++	if (list_empty(&b->readers)) {
++		raw_spin_unlock(&b->guard);
++		return false;
++	}
++	local_irq_disable();
++	list_add(&cursor.list, &b->readers);
++	do {
++		struct list_head *pos = cursor.list.next;
++		int n = 0, left = MR3_BATCH, i;
++
++		while (pos != &b->readers && left) {
++			struct mr3_link *link = list_entry(pos, struct mr3_link, list);
++			struct mr3_guard *g;
++
++			pos = pos->next;
++			if (!link->lock)
++				continue;
++			left--;
++			if (link->lock != l)
++				continue;
++			found = true;
++			if (op == MR3_PROBE)
++				break;
++
++			g = container_of(link, struct mr3_guard, link);
++			if (!g->drain) {
++				/* No PI source is live until the first update. */
++				if (op == MR3_CANCEL)
++					continue;
++				g->source.prio = MAX_PRIO;
++				g->source.next = NULL;
++				spin_lock(&q->lock);
++				WRITE_ONCE(l->pending, l->pending + 1);
++				spin_unlock(&q->lock);
++				g->drain = q;
++			}
++			if (mr_set(g->owner, &g->source, prio))
++				targets[n++] = get_task_struct(g->owner);
++			if (op == MR3_CANCEL)
++				mr3_unenroll(l, g);
++		}
++		done = pos == &b->readers || (op == MR3_PROBE && found);
++		list_del(&cursor.list);
++		if (!done)
++			list_add_tail(&cursor.list, pos);
++		raw_spin_unlock_irq(&b->guard);
++
++		for (i = 0; i < n; i++) {
++			rt_mutex_adjust_pi(targets[i]);
++			put_task_struct(targets[i]);
++		}
++		if (!done)
++			raw_spin_lock_irq(&b->guard);
++	} while (!done);
++	return found;
++}
++
++/*
++ * A bit indexes a residue class, never a CPU online mask. A migrated
++ * reader can still be linked on a CPU that went offline. Visit all
++ * possible aliases. Drop a class from later passes only if empty.
++ */
++static bool mr3_scan(struct rwlock_mr3 *l, int prio, enum mr3_op op,
++		     unsigned long *candidates, wait_queue_head_t *q)
++{
++	unsigned long left = *candidates, live = 0;
++
++	if (op == MR3_CANCEL || prio < 0 || prio >= MAX_RT_PRIO)
++		prio = MAX_PRIO;
++	while (left) {
++		unsigned int bit = __ffs(left), cpu;
++
++		left &= left - 1;
++		for (cpu = bit; cpu < nr_cpu_ids; cpu += MR3_SLOTS) {
++			if (!cpu_possible(cpu))
++				continue;
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++			WRITE_ONCE(l->visits, l->visits + 1);
++#endif
++			if (!mr3_visit(l, mr3_bucket_at(l, cpu), prio, op, q))
++				continue;
++			if (op == MR3_PROBE)
++				return true;
++			live |= BIT(bit);
++		}
++	}
++	*candidates = live;
++	return live != 0;
++}
++
++static int mr3_wait(struct rwlock_mr3 *l, int sampled, bool interruptible,
++		    wait_queue_head_t *q)
++{
++	struct mr_notice notice = { .queue = q };
++	int ret = 0;
++
++	init_irq_work(&notice.work, mr_notify);
++	raw_spin_lock_irq(&current->pi_lock);
++	if (current->prio != sampled) {
++		raw_spin_unlock_irq(&current->pi_lock);
++		return 0;
++	}
++	WRITE_ONCE(current->mr_notify, &notice.work);
++	raw_spin_unlock_irq(&current->pi_lock);
++	if (interruptible)
++		ret = wait_event_interruptible(*q,
++				!READ_ONCE(l->pending) || !READ_ONCE(current->mr_notify));
++	else
++		wait_event(*q,
++			   !READ_ONCE(l->pending) || !READ_ONCE(current->mr_notify));
++	raw_spin_lock_irq(&current->pi_lock);
++	WRITE_ONCE(current->mr_notify, NULL);
++	raw_spin_unlock_irq(&current->pi_lock);
++	irq_work_sync(&notice.work);
++	return ret;
++}
++
++static unsigned long mr3_close(struct rwlock_mr3 *l)
++{
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	WRITE_ONCE(l->visits, 0);
++#endif
++	return atomic_long_xchg(&l->admission, MR3_CLOSED);
++}
++
++static void mr3_open(struct rwlock_mr3 *l, unsigned long hints)
++{
++	atomic_long_set_release(&l->admission, hints);
++	rt_mutex_unlock(&l->gate);
++}
++
++/* Serialize with an enrolled reader finishing its last wake. */
++static bool mr3_empty(struct rwlock_mr3 *l, wait_queue_head_t *q)
++{
++	bool empty;
++
++	spin_lock_irq(&q->lock);
++	empty = !l->pending;
++	spin_unlock_irq(&q->lock);
++	return empty;
++}
++
++/*
++ * After close, pending can only fall once the first scan is complete.
++ * The owner has dropped its announcement. If no other writer has
++ * announced, allow more than one reader to finish within the same
++ * interval, provided the owner and readers could run concurrently.
++ * With peers, extend only for the last reader. Leave room for both
++ * the owner and that reader. Never refill the budget on progress.
++ * Neither loop authorizes entry. The caller still joins the last wake.
++ */
++#define MR3_DRAIN_EXTRA 1536
++#define MR3_DRAIN_RESERVED_CPUS 2
++
++static void mr3_poll_drain(struct rwlock_mr3 *l, int prio, unsigned int cpus)
++{
++	unsigned int left = mr3_drain_budget(cpus, READ_ONCE(l->pending));
++
++	while (left && READ_ONCE(l->pending)) {
++		if (need_resched() || READ_ONCE(current->prio) != prio ||
++		    (!(left & 31) && !single_task_running()))
++			return;
++		cpu_relax();
++		left--;
++	}
++
++	if (left || cpus <= MR3_SMALL_CPUS)
++		return;
++	for (left = MR3_DRAIN_EXTRA; left && READ_ONCE(l->pending); left--) {
++		if (need_resched() || READ_ONCE(current->prio) != prio)
++			break;
++		if (!(left & 31)) {
++			unsigned int pending = READ_ONCE(l->pending);
++			unsigned int peers = atomic_read(&l->writers);
++
++			cpus = num_online_cpus();
++			if (cpus <= MR3_SMALL_CPUS || pending >= cpus ||
++			    peers > cpus - MR3_DRAIN_RESERVED_CPUS ||
++			    (peers && pending > 1) ||
++			    !single_task_running())
++				break;
++		}
++		cpu_relax();
++	}
++}
++
++/*
++ * One queue per drain, never published on an empty snapshot. A scan
++ * returning no match acquired every remaining bucket, so all previously
++ * enrolled guards have completed unenroll. Otherwise pair with the final
++ * reader through mr3_empty(). mr3_wait() joins the IRQ work before return.
++ */
++static int mr3_drain_slow(struct rwlock_mr3 *l, bool interruptible,
++			  unsigned long snapshot)
++{
++	DECLARE_WAIT_QUEUE_HEAD_ONSTACK(changed);
++	unsigned long candidates = snapshot;
++	bool can_poll = !interruptible;
++
++	while (candidates) {
++		int prio = READ_ONCE(current->prio);
++
++		if (!mr3_scan(l, prio, MR3_UPDATE, &candidates, &changed) ||
++		    mr3_empty(l, &changed))
++			break;
++
++		/*
++		 * Readers are already enrolled. A short drain can finish
++		 * without putting the writer to sleep. Never renew the
++		 * budget on a priority rescan. Only mr3_empty() can confirm
++		 * the final wake has finished using the stack queue.
++		 */
++		if (can_poll && !rt_prio(prio) && single_task_running() &&
++		    atomic_read(&l->writers) + 1 < num_online_cpus()) {
++			mr3_poll_drain(l, prio, num_online_cpus());
++			if (mr3_empty(l, &changed))
++				break;
++		}
++		can_poll = false;
++		if (mr3_wait(l, prio, interruptible, &changed)) {
++			mr3_scan(l, MAX_PRIO, MR3_CANCEL, &candidates,
++				 &changed);
++			BUG_ON(!mr3_empty(l, &changed));
++			mr3_open(l, snapshot);
++			return -EINTR;
++		}
++		/* No new readers can enter. No full rescan on final wake. */
++		if (mr3_empty(l, &changed))
++			break;
++	}
++	return 0;
++}
++
++static bool mr3_retry_write(struct rwlock_mr3 *l)
++{
++	unsigned int i;
++
++	if (!MR3_WRITE_RETRIES || num_online_cpus() < 2 ||
++	    atomic_read(&l->writers) >= 2)
++		return false;
++	for (i = MR3_WRITE_RETRIES; mr3_retry(l, i); i--) {
++		if (atomic_read(&l->writers) != 1)
++			break;
++		if (!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate))
++			return true;
++		cpu_relax();
++	}
++	return false;
++}
++
++/*
++ * Announce before retry so fast readers see a contended writer even
++ * before it queues. Only the sole announced writer may retry. Drop
++ * exactly our reference after close or on interrupted gate acquisition.
++ * A racing reader that beat close is still covered by the snapshot.
++ */
++static int mr3_write_acquire(struct rwlock_mr3 *l, bool interruptible)
++{
++	unsigned long snapshot;
++	int ret;
++
++	mr_context();
++	if (likely(!rt_mutex_is_locked(&l->gate) && rt_mutex_trylock(&l->gate))) {
++		snapshot = mr3_close(l);
++		goto drain;
++	}
++
++	atomic_inc(&l->writers);
++	if (interruptible) {
++		ret = rt_mutex_lock_interruptible(&l->gate);
++		if (ret) {
++			atomic_dec(&l->writers);
++			return ret;
++		}
++	} else if (!mr3_retry_write(l)) {
++		if (rt_prio(READ_ONCE(current->prio)))
++			rt_mutex_lock(&l->gate);
++		else
++			/* A NULL guard is a writer, never a batch follower. */
++			rt_mutex_mr_enter(&l->gate, NULL);
++	}
++	snapshot = mr3_close(l);
++	atomic_dec(&l->writers);
++drain:
++	return snapshot ? mr3_drain_slow(l, interruptible, snapshot) : 0;
++}
++
++void mr3_write_lock(struct rwlock_mr3 *l)
++{
++	mr3_write_acquire(l, false);
++}
++EXPORT_SYMBOL_GPL(mr3_write_lock);
++
++int mr3_write_lock_interruptible(struct rwlock_mr3 *l)
++{
++	return mr3_write_acquire(l, true);
++}
++EXPORT_SYMBOL_GPL(mr3_write_lock_interruptible);
++
++int mr3_write_trylock(struct rwlock_mr3 *l)
++{
++	unsigned long snapshot, candidates;
++
++	mr_context();
++	if (!rt_mutex_trylock(&l->gate))
++		return 0;
++	snapshot = mr3_close(l);
++	candidates = snapshot;
++	if (!mr3_scan(l, MAX_PRIO, MR3_PROBE, &candidates, NULL))
++		return 1;
++	mr3_open(l, snapshot);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(mr3_write_trylock);
++
++void mr3_write_unlock(struct rwlock_mr3 *l)
++{
++	mr_context();
++	BUG_ON(rt_mutex_owner(&l->gate) != current);
++
++	/*
++	 * Publish the completed write while we still own the gate. Grant
++	 * only the contiguous eligible reader prefix, with the same total
++	 * bound as a reader-led batch. A writer, RT or interruptible waiter
++	 * stops the grant. No grants on aborted drains or failed trylocks.
++	 * Followers observe registration via gate.wait_lock. A following
++	 * writer must acquire the gate and drain every published guard.
++	 */
++	atomic_long_set_release(&l->admission, 0);
++	if (!rt_prio(READ_ONCE(current->prio)))
++		rt_mutex_mr_grant(l, MR3_GRANT_LIMIT);
++	rt_mutex_unlock(&l->gate);
++}
++EXPORT_SYMBOL_GPL(mr3_write_unlock);
+diff --git a/kernel/locking/rwlock_mr3_poll.h b/kernel/locking/rwlock_mr3_poll.h
+new file mode 100644
+index 000000000..7d3a293f8
+--- /dev/null
++++ b/kernel/locking/rwlock_mr3_poll.h
+@@ -0,0 +1,49 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _KERNEL_LOCKING_MR3_POLL_H
++#define _KERNEL_LOCKING_MR3_POLL_H
++
++/* Transient counts are tuning hints only. Never use them for admission. */
++#define MR3_SMALL_CPUS 4
++#define MR3_GATE_RETRIES 8192
++#define MR3_WRITER_RETRIES 1024
++#define MR3_READER_RETRIES 4096
++#define MR3_LAST_RETRIES 1024
++#define MR3_BUSY_RETRIES 128
++
++static inline bool mr3_adaptive(unsigned int cpus)
++{
++	return cpus > 2 && cpus <= MR3_SMALL_CPUS;
++}
++
++static inline unsigned int mr3_gate_budget(unsigned int cpus, bool reader,
++					    unsigned int writers,
++					    unsigned int pending)
++{
++	/* Reserve room for the owner. A queued writer counts itself. */
++	if (cpus <= 2 || writers >= cpus - 1)
++		return 0;
++	if (cpus > MR3_SMALL_CPUS)
++		return MR3_GATE_RETRIES;
++	if (!reader)
++		return writers > 1 ? MR3_BUSY_RETRIES : MR3_WRITER_RETRIES;
++	if (writers || pending > 1)
++		return MR3_BUSY_RETRIES;
++	return pending ? MR3_LAST_RETRIES : MR3_READER_RETRIES;
++}
++
++/* Once shortened, an in-flight poll never borrows a fresh budget. */
++static inline unsigned int mr3_gate_cap(unsigned int left, unsigned int budget)
++{
++	return left < budget ? left : budget;
++}
++
++static inline unsigned int mr3_drain_budget(unsigned int cpus,
++					     unsigned int pending)
++{
++	if (cpus < 2)
++		return 0;
++	if (cpus > MR3_SMALL_CPUS)
++		return 512;
++	return mr3_adaptive(cpus) && pending == 1 ? 512 : 128;
++}
++#endif
+diff --git a/kernel/locking/rwlock_mr_common.h b/kernel/locking/rwlock_mr_common.h
+new file mode 100644
+index 000000000..574fe483a
+--- /dev/null
++++ b/kernel/locking/rwlock_mr_common.h
+@@ -0,0 +1,66 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _LOCKING_RWLOCK_MR_COMMON_H
++#define _LOCKING_RWLOCK_MR_COMMON_H
++static __always_inline bool mr_bad_context(void)
++{
++	return in_atomic() || in_interrupt() || irqs_disabled() ||
++	       READ_ONCE(current->state) != TASK_RUNNING;
++}
++
++static void mr_context(void)
++{
++	BUG_ON(mr_bad_context());
++}
++
++/* state or bucket -> holder's pi_lock -> rq. MAX_PRIO means unlinked. */
++static bool mr_set(struct task_struct *p, struct rw_mr_source *s, int prio)
++{
++	struct rw_mr_source **pos;
++	int old;
++	bool changed;
++
++	if (!p || s->prio == prio)
++		return false;
++	raw_spin_lock(&p->pi_lock);
++	old = p->prio;
++	if (s->prio != MAX_PRIO) {
++		pos = &p->mr_sources;
++		while (*pos && *pos != s)
++			pos = &(*pos)->next;
++		BUG_ON(!*pos);
++		*pos = s->next;
++		s->next = NULL;
++	}
++	s->prio = prio;
++	if (prio != MAX_PRIO) {
++		pos = &p->mr_sources;
++		while (*pos && (*pos)->prio <= prio)
++			pos = &(*pos)->next;
++		s->next = *pos;
++		*pos = s;
++	}
++	rt_mutex_mr_recompute(p);
++	changed = old != p->prio;
++	raw_spin_unlock(&p->pi_lock);
++	return changed;
++}
++
++/*
++ * One stack notification per sleep. A priority change before arming is
++ * caught by the comparison under pi_lock. After arming, the scheduler
++ * clears mr_notify under the same lock and queues exactly one callback.
++ * Check the cleared pointer even if priority already changed back.
++ */
++struct mr_notice {
++	struct irq_work work;
++	wait_queue_head_t *queue;
++};
++
++static void mr_notify(struct irq_work *work)
++{
++	struct mr_notice *notice = container_of(work, struct mr_notice, work);
++
++	wake_up_all(notice->queue);
++}
++
++#endif
+diff --git a/kernel/locking/rwlock_paired_mr.h b/kernel/locking/rwlock_paired_mr.h
+new file mode 100644
+index 000000000..f2733decf
+--- /dev/null
++++ b/kernel/locking/rwlock_paired_mr.h
+@@ -0,0 +1,397 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Included by rwlock_pi.c for the paired MR backend. */
++#include <linux/slab.h>
++
++/*
++ * Only current manipulates the chain. Other tasks see guard through
++ * MR's bucket lock, never next. Keep one idle node iff the list is
++ * otherwise empty. A reader may migrate and unlock in arbitrary order.
++ */
++struct paired_reader {
++	struct mr3_guard guard;
++	struct paired_reader *next;
++};
++
++/*
++ * Global emergency storage, not a per-lock reader limit. Borrow only on
++ * a failed blocking allocation and never put a borrowed node in a cache.
++ * The bit serializes reuse after full MR unlink, including cancellation.
++ */
++/*
++ * Bank 0 is the original eight-entry reserve. Only tasks already using
++ * both private guards may borrow from banks 1..8. Keep a single array
++ * so the fast unlock can still identify all loans with one range test.
++ */
++#define PAIR_BANK_SIZE 8
++#define PAIR_DEEP_BANKS 8
++
++struct pair_bank {
++	unsigned long used;
++} ____cacheline_aligned_in_smp;
++
++static struct pair_bank pair_banks[1 + PAIR_DEEP_BANKS];
++static struct paired_reader
++	pair_reserve[PAIR_BANK_SIZE * (1 + PAIR_DEEP_BANKS)] __aligned(64);
++
++static bool pair_borrowed(struct paired_reader *r)
++{
++	return (unsigned long)r - (unsigned long)pair_reserve < sizeof(pair_reserve);
++}
++
++void paired_mr_free_cache(struct task_struct *task)
++{
++	struct paired_reader *r = task->paired_readers;
++	unsigned int i;
++
++	/* An active guard is not an idle allocation. A reserve slot is
++	 * never heap memory. Neither may be passed to kfree here.
++	 */
++	for (i = 0; i < ARRAY_SIZE(task->paired_spill); i++)
++		WARN_ON_ONCE(task->paired_spill[i].owner);
++	if (WARN_ON_ONCE(task->paired_deep ||
++			 (r && (pair_borrowed(r) || r->guard.owner || r->next))))
++		return;
++	kfree(r);
++}
++
++static struct paired_reader *pair_claim(unsigned int bank)
++{
++	unsigned long *used = &pair_banks[bank].used;
++	unsigned long candidates = ~READ_ONCE(*used) & GENMASK(PAIR_BANK_SIZE - 1, 0);
++
++	BUILD_BUG_ON(sizeof(struct paired_reader) != 64);
++	BUILD_BUG_ON(PAIR_BANK_SIZE > BITS_PER_LONG);
++	/* The snapshot is only a hint. Claim with acquire ordering and
++	 * try each candidate at most once, even during concurrent churn.
++	 */
++	while (candidates) {
++		unsigned int bit = __ffs(candidates);
++
++		if (!test_and_set_bit_lock(bit, used))
++			return &pair_reserve[bank * PAIR_BANK_SIZE + bit];
++		candidates &= candidates - 1;
++	}
++	return NULL;
++}
++
++static noinline struct paired_reader *pair_borrow(void)
++{
++	struct paired_reader *r = pair_claim(0);
++	unsigned int i, start;
++
++	if (r)
++		return r;
++	for (i = 0; i < ARRAY_SIZE(current->paired_spill); i++)
++		if (!current->paired_spill[i].owner)
++			return NULL;
++
++	/* CPU is a placement hint only. Return to the original bank by
++	 * address, including after migration or interrupted admission.
++	 */
++	start = raw_smp_processor_id() % PAIR_DEEP_BANKS;
++	for (i = 0; i < PAIR_DEEP_BANKS; i++) {
++		r = pair_claim(1 + (start + i) % PAIR_DEEP_BANKS);
++		if (r)
++			return r;
++	}
++	return NULL;
++}
++
++/* An invalid blocking lock cannot report failure. Returning would let
++ * the caller enter a critical section without exclusion. Restrict this
++ * assertion to the two void acquisition operations.
++ */
++static struct rwlock_pi_pair *pair_require(rwlock_t *l)
++{
++	BUG_ON(!rwlock_pair_valid(l));
++	return container_of(l, struct rwlock_pi_pair, front);
++}
++
++static struct paired_reader *pair_get_reader(void)
++{
++	struct paired_reader *r = current->paired_readers;
++
++	if (r && !r->guard.owner) {
++		current->paired_readers = NULL;
++		return r;
++	}
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR_TEST
++	if (unlikely(current->paired_fail_alloc)) {
++		current->paired_fail_alloc = false;
++		return NULL;
++	}
++#endif
++	/* No reclaim or waiting for another task to release a record. */
++	return kmalloc(sizeof(*r), GFP_NOWAIT | __GFP_NOWARN);
++}
++
++static void pair_put_reader(struct paired_reader *r)
++{
++	if (unlikely(pair_borrowed(r))) {
++		unsigned int index = r - pair_reserve;
++
++		clear_bit_unlock(index % PAIR_BANK_SIZE,
++				 &pair_banks[index / PAIR_BANK_SIZE].used);
++		return;
++	}
++	if (current->paired_readers) {
++		kfree(r);
++		return;
++	}
++	r->guard.owner = NULL;
++	r->next = NULL;
++	current->paired_readers = r;
++}
++
++/*
++ * No memory allocation or global wait here. After all banks miss, a deep
++ * reader reserves the pair's own guard before MR admission. No writer or ordinary reader ever
++ * takes spill_lock. It is held across the read, never across a bucket lock
++ * acquisition in the reverse direction. The owner inherits via rt_mutex
++ * and the actual reader via MR, even when both queues are occupied.
++ */
++static noinline int pair_spill_read(struct rwlock_pi_pair *p, bool interruptible)
++{
++	struct mr3_guard *g;
++	unsigned int i;
++	int ret;
++
++	for (i = 0; i < ARRAY_SIZE(current->paired_spill); i++) {
++		g = &current->paired_spill[i];
++		if (!g->owner) {
++			if (interruptible)
++				return mr3_read_lock_interruptible(&p->backend, g);
++			mr3_read_lock(&p->backend, g);
++			return 0;
++		}
++	}
++
++	g = &p->spill_guard;
++	if (interruptible) {
++		ret = rt_mutex_lock_interruptible(&p->spill_lock);
++		if (ret)
++			return ret;
++		ret = mr3_read_lock_interruptible(&p->backend, g);
++		if (ret) {
++			rt_mutex_unlock(&p->spill_lock);
++			return ret;
++		}
++	} else {
++		rt_mutex_lock(&p->spill_lock);
++		mr3_read_lock(&p->backend, g);
++	}
++	current->paired_deep++;
++	return 0;
++}
++
++/* An explicitly supplied guard bypasses even the per-pair reserve. */
++int paired_mr_read_guarded(struct rwlock_pi_pair *p, struct mr3_guard *g)
++{
++	if (!p || !g || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	if (g->owner)
++		return -EBUSY;
++	return mr3_read_lock_interruptible(&p->backend, g);
++}
++EXPORT_SYMBOL_GPL(paired_mr_read_guarded);
++
++int paired_mr_release_guarded(struct rwlock_pi_pair *p, struct mr3_guard *g)
++{
++	if (!p || !g || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	if (g->owner != current || g->link.lock != &p->backend ||
++	    g->source.bucket_cpu >= nr_cpu_ids)
++		return -EPERM;
++	mr3_read_unlock(&p->backend, g);
++	return 0;
++}
++EXPORT_SYMBOL_GPL(paired_mr_release_guarded);
++
++enum pair_mode { PAIR_BLOCK, PAIR_SIGNAL, PAIR_TRY };
++
++/* Use errno convention internally, including for the try path. */
++static int pair_read(struct rwlock_pi_pair *p, enum pair_mode mode)
++{
++	struct paired_reader *r;
++	int ret = 0;
++
++	pi_require_context();
++	r = pair_get_reader();
++	if (!r) {
++		if (mode == PAIR_TRY)
++			return -EBUSY;
++		r = pair_borrow();
++		if (!r)
++			return pair_spill_read(p, mode == PAIR_SIGNAL);
++	}
++	if (mode == PAIR_TRY)
++		ret = mr3_read_trylock(&p->backend, &r->guard) ? 0 : -EBUSY;
++	else if (mode == PAIR_SIGNAL)
++		ret = mr3_read_lock_interruptible(&p->backend, &r->guard);
++	else
++		mr3_read_lock(&p->backend, &r->guard);
++
++	if (ret) {
++		pair_put_reader(r);
++		return ret;
++	}
++	r->next = current->paired_readers;
++	current->paired_readers = r;
++	return 0;
++}
++
++void paired_read_lock(rwlock_t *l)
++{
++	struct rwlock_pi_pair *p = pair_require(l);
++	struct paired_reader *r = current->paired_readers;
++
++	/* MR validates context and publishes owner. On a warm, single
++	 * acquisition the task and next pointers need no updates.
++	 */
++	if (likely(r && !r->guard.owner)) {
++		mr3_read_lock(&p->backend, &r->guard);
++		return;
++	}
++	pair_read(p, PAIR_BLOCK);
++}
++EXPORT_SYMBOL(paired_read_lock);
++
++int paired_mr_read_interruptible(struct rwlock_pi_pair *p)
++{
++	if (!p || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	return pair_read(p, PAIR_SIGNAL);
++}
++EXPORT_SYMBOL_GPL(paired_mr_read_interruptible);
++
++int paired_read_trylock(rwlock_t *l)
++{
++	return rwlock_pair_valid(l) && !pi_invalid_context() &&
++	       !pair_read(container_of(l, struct rwlock_pi_pair, front), PAIR_TRY);
++}
++EXPORT_SYMBOL(paired_read_trylock);
++
++static int pair_release_read(struct rwlock_pi_pair *p)
++{
++	struct paired_reader **link = &current->paired_readers, *r;
++	unsigned int i;
++
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	r = *link;
++	while (r && r->guard.owner) {
++		if (r->guard.link.lock == &p->backend) {
++			if (unlikely(r->guard.owner != current ||
++				     r->guard.source.bucket_cpu >= nr_cpu_ids))
++				return -EPERM;
++			*link = r->next;
++			mr3_read_unlock(&p->backend, &r->guard);
++			pair_put_reader(r);
++			return 0;
++		}
++		link = &r->next;
++		r = *link;
++	}
++
++	for (i = 0; i < ARRAY_SIZE(current->paired_spill); i++) {
++		struct mr3_guard *g = &current->paired_spill[i];
++
++		if (g->owner && g->link.lock == &p->backend)
++			return paired_mr_release_guarded(p, g);
++	}
++
++	/* Verify ownership before touching the shared guard. Do not let a
++	 * read on a different pair authorize release of this one.
++	 */
++	if (!current->paired_deep || rt_mutex_owner(&p->spill_lock) != current)
++		return -EPERM;
++	if (paired_mr_release_guarded(p, &p->spill_guard))
++		return -EPERM;
++	current->paired_deep--;
++	rt_mutex_unlock(&p->spill_lock);
++	return 0;
++}
++
++int paired_mr_read_release(struct rwlock_pi_pair *p)
++{
++	if (!p || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	return pair_release_read(p);
++}
++EXPORT_SYMBOL_GPL(paired_mr_read_release);
++
++void paired_read_unlock(rwlock_t *l)
++{
++	struct paired_reader *r;
++	struct rwlock_pi_pair *p;
++
++	if (WARN_ON_ONCE(!rwlock_pair_valid(l)))
++		return;
++	p = container_of(l, struct rwlock_pi_pair, front);
++	r = current->paired_readers;
++	/* The MR fast path checks context before touching the bucket.
++	 * The slow path validates it before making any list changes.
++	 */
++	if (likely(r && r->guard.owner == current && !r->next &&
++		   r->guard.link.lock == &p->backend && !pair_borrowed(r))) {
++		mr3_read_unlock(&p->backend, &r->guard);
++		return;
++	}
++	WARN_ON_ONCE(pair_release_read(p));
++}
++EXPORT_SYMBOL(paired_read_unlock);
++
++void paired_write_lock(rwlock_t *l)
++{
++	mr3_write_lock(&pair_require(l)->backend);
++}
++EXPORT_SYMBOL(paired_write_lock);
++
++int paired_mr_write_interruptible(struct rwlock_pi_pair *p)
++{
++	if (!p || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	return mr3_write_lock_interruptible(&p->backend);
++}
++EXPORT_SYMBOL_GPL(paired_mr_write_interruptible);
++
++int paired_write_trylock(rwlock_t *l)
++{
++	return rwlock_pair_valid(l) && !pi_invalid_context() &&
++	       mr3_write_trylock(&container_of(l, struct rwlock_pi_pair, front)->backend);
++}
++EXPORT_SYMBOL(paired_write_trylock);
++
++static int pair_release_write(struct rwlock_pi_pair *p)
++{
++	if (pi_invalid_context())
++		return -EWOULDBLOCK;
++	if (!mr3_closed(&p->backend) || rt_mutex_owner(&p->backend.gate) != current)
++		return -EPERM;
++	mr3_write_unlock(&p->backend);
++	return 0;
++}
++
++int paired_mr_write_release(struct rwlock_pi_pair *p)
++{
++	if (!p || !rwlock_pair_valid(&p->front))
++		return -EINVAL;
++	return pair_release_write(p);
++}
++EXPORT_SYMBOL_GPL(paired_mr_write_release);
++
++void paired_write_unlock(rwlock_t *l)
++{
++	if (WARN_ON_ONCE(!rwlock_pair_valid(l)))
++		return;
++	WARN_ON_ONCE(pair_release_write(container_of(l, struct rwlock_pi_pair, front)));
++}
++EXPORT_SYMBOL(paired_write_unlock);
+diff --git a/kernel/locking/rwlock_pi.c b/kernel/locking/rwlock_pi.c
+new file mode 100644
+index 000000000..6d052aac2
+--- /dev/null
++++ b/kernel/locking/rwlock_pi.c
+@@ -0,0 +1,193 @@
++// SPDX-License-Identifier: GPL-2.0
++#include <linux/export.h>
++#include <linux/rwlock_pi.h>
++#include <linux/sched.h>
++#include <linux/sched/debug.h>
++#include "rtmutex_common.h"
++#include "rwbase_pi.h"
++
++static bool pi_invalid_context(void)
++{
++	return in_interrupt() || in_atomic() || irqs_disabled() ||
++	       READ_ONCE(current->state) != TASK_RUNNING;
++}
++
++static void pi_require_context(void)
++{
++	if (WARN_ON_ONCE(pi_invalid_context()))
++		BUG();
++}
++
++static void pi_require_not_held(rwlock_pi_t *lock)
++{
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	if (debug_locks && !current->lockdep_recursion &&
++	    WARN_ON_ONCE(lockdep_is_held(lock)))
++		BUG();
++#endif
++}
++
++void __rwlock_init_pi(rwlock_pi_t *lock, const char *name,
++		      struct lock_class_key *key)
++{
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	debug_check_no_locks_freed(lock, sizeof(*lock));
++	lockdep_init_map_wait(&lock->dep_map, name, key, 0, LD_WAIT_SLEEP);
++#endif
++	atomic_set(&lock->readers, RWBASE_PI_READER_BIAS);
++	__rt_mutex_init(&lock->gate, name, key);
++	lock->gate.owner = (struct task_struct *)RT_MUTEX_PI_TAG;
++}
++EXPORT_SYMBOL(__rwlock_init_pi);
++
++void pi_read_lock(rwlock_pi_t *lock)
++{
++	pi_require_context();
++	pi_require_not_held(lock);
++	might_sleep();
++	lock_acquire_shared(&lock->dep_map, 0, 0, NULL, _RET_IP_);
++	rwbase_pi_read_lock(&lock->readers, &lock->gate, TASK_UNINTERRUPTIBLE);
++}
++EXPORT_SYMBOL(pi_read_lock);
++
++void pi_write_lock(rwlock_pi_t *lock)
++{
++	pi_require_context();
++	pi_require_not_held(lock);
++	might_sleep();
++	lock_acquire_exclusive(&lock->dep_map, 0, 0, NULL, _RET_IP_);
++	rwbase_pi_write_lock(&lock->readers, &lock->gate, TASK_UNINTERRUPTIBLE);
++}
++EXPORT_SYMBOL(pi_write_lock);
++
++int pi_read_trylock(rwlock_pi_t *lock)
++{
++	if (WARN_ON_ONCE(pi_invalid_context()))
++		return 0;
++	pi_require_not_held(lock);
++	if (!rwbase_pi_read_trylock(&lock->readers, &lock->gate))
++		return 0;
++	lock_acquire_shared(&lock->dep_map, 0, 1, NULL, _RET_IP_);
++	return 1;
++}
++EXPORT_SYMBOL(pi_read_trylock);
++
++int pi_write_trylock(rwlock_pi_t *lock)
++{
++	if (WARN_ON_ONCE(pi_invalid_context()))
++		return 0;
++	pi_require_not_held(lock);
++	if (!rwbase_pi_write_trylock(&lock->readers, &lock->gate))
++		return 0;
++	lock_acquire_exclusive(&lock->dep_map, 0, 1, NULL, _RET_IP_);
++	return 1;
++}
++EXPORT_SYMBOL(pi_write_trylock);
++
++void pi_read_unlock(rwlock_pi_t *lock)
++{
++	pi_require_context();
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	lockdep_assert_held_read(lock);
++#endif
++	lock_release(&lock->dep_map, _RET_IP_);
++	rwbase_pi_read_unlock(&lock->readers, &lock->gate);
++}
++EXPORT_SYMBOL(pi_read_unlock);
++
++void pi_write_unlock(rwlock_pi_t *lock)
++{
++	pi_require_context();
++	if (WARN_ON_ONCE(rt_mutex_owner(&lock->gate) != current))
++		BUG();
++	lock_release(&lock->dep_map, _RET_IP_);
++	rwbase_pi_write_release(&lock->readers, &lock->gate, false);
++}
++EXPORT_SYMBOL(pi_write_unlock);
++
++#ifdef CONFIG_RWLOCK_PI_PAIRED
++void __rwlock_init_paired(struct rwlock_pi_pair *pair, const char *name,
++			  struct lock_class_key *key)
++{
++	BUILD_BUG_ON(offsetof(struct rwlock_pi_pair, front));
++	BUILD_BUG_ON(offsetof(rwlock_native_t, base));
++	BUILD_BUG_ON(sizeof(rwlock_native_t) != sizeof(rwlock_t));
++	BUILD_BUG_ON(__alignof__(rwlock_native_t) != __alignof__(rwlock_t));
++	BUILD_BUG_ON(offsetof(arch_rwlock_t, wlocked) != 0);
++	BUILD_BUG_ON(_QW_LOCKED != 0xff || _QW_WAITING != 0x100 ||
++		     _QR_BIAS != 0x200);
++	BUILD_BUG_ON(sizeof(arch_rwlock_t) != sizeof(unsigned long));
++	BUILD_BUG_ON(offsetof(rwlock_t, paired.cookie) != 0);
++	BUILD_BUG_ON(__alignof__(struct rwlock_pi_pair) < 16);
++	BUG_ON((unsigned long)pair & 15);
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++	mr3_init(&pair->backend);
++	__rt_mutex_init(&pair->spill_lock, name, key);
++	pair->spill_guard.owner = NULL;
++#else
++	__rwlock_init_pi(&pair->backend, name, key);
++#endif
++	WRITE_ONCE(pair->front.paired.cookie, RWLOCK_PAIR_COOKIE(&pair->front));
++}
++EXPORT_SYMBOL(__rwlock_init_paired);
++
++#ifdef CONFIG_RWLOCK_PI_PAIRED_MR
++#include "rwlock_paired_mr.h"
++#else
++static __always_inline rwlock_pi_t *paired_candidate(rwlock_t *lock)
++{
++	/* Check within the front before deriving the backend address. */
++	if (unlikely(!rwlock_pair_valid(lock)))
++		return NULL;
++	return &container_of(lock, struct rwlock_pi_pair, front)->backend;
++}
++
++static __always_inline rwlock_pi_t *paired_backend(rwlock_t *lock)
++{
++	rwlock_pi_t *backend = paired_candidate(lock);
++
++	BUG_ON(!backend);
++	return backend;
++}
++
++void paired_read_lock(rwlock_t *lock)
++{
++	pi_read_lock(paired_backend(lock));
++}
++EXPORT_SYMBOL(paired_read_lock);
++
++void paired_write_lock(rwlock_t *lock)
++{
++	pi_write_lock(paired_backend(lock));
++}
++EXPORT_SYMBOL(paired_write_lock);
++
++int paired_read_trylock(rwlock_t *lock)
++{
++	rwlock_pi_t *backend = paired_candidate(lock);
++
++	return backend ? pi_read_trylock(backend) : 0;
++}
++EXPORT_SYMBOL(paired_read_trylock);
++
++int paired_write_trylock(rwlock_t *lock)
++{
++	rwlock_pi_t *backend = paired_candidate(lock);
++
++	return backend ? pi_write_trylock(backend) : 0;
++}
++EXPORT_SYMBOL(paired_write_trylock);
++
++void paired_read_unlock(rwlock_t *lock)
++{
++	pi_read_unlock(paired_backend(lock));
++}
++EXPORT_SYMBOL(paired_read_unlock);
++
++void paired_write_unlock(rwlock_t *lock)
++{
++	pi_write_unlock(paired_backend(lock));
++}
++EXPORT_SYMBOL(paired_write_unlock);
++#endif
++#endif
+diff --git a/kernel/locking/rwsem.c b/kernel/locking/rwsem.c
+index cc5cc889b..f53bf66ae 100644
+--- a/kernel/locking/rwsem.c
++++ b/kernel/locking/rwsem.c
+@@ -29,6 +29,10 @@
+ #include <linux/atomic.h>
+ 
+ #include "lock_events.h"
++#ifdef CONFIG_RWSEM_PI
++#include "rtmutex_common.h"
++#include "rwbase_pi.h"
++#endif
+ 
+ /*
+  * The least significant 3 bits of the owner value has the following
+@@ -1332,11 +1336,131 @@ static struct rw_semaphore *rwsem_downgrade_wake(struct rw_semaphore *sem)
+ 	return sem;
+ }
+ 
++#ifdef CONFIG_RWSEM_PI
++static_assert(offsetof(struct rw_semaphore, owner) ==
++	      offsetof(struct rw_semaphore, pi.gate.owner));
++static_assert(sizeof_field(struct rw_semaphore, owner) ==
++	      sizeof_field(struct rt_mutex, owner));
++static_assert(!(RWSEM_OWNER_FLAGS_MASK & RT_MUTEX_PI_TAG));
++static_assert(L1_CACHE_BYTES >= 2 * RT_MUTEX_PI_TAG);
++
++void __init_rwsem_pi(struct rw_semaphore *sem, const char *name,
++		   struct lock_class_key *key)
++{
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	debug_check_no_locks_freed(sem, sizeof(*sem));
++	lockdep_init_map_wait(&sem->dep_map, name, key, 0, LD_WAIT_SLEEP);
++#endif
++#ifdef CONFIG_DEBUG_RWSEMS
++	sem->magic = sem;
++#endif
++	atomic_set(&sem->pi.readers, RWSEM_PI_READER_BIAS);
++	__rt_mutex_init(&sem->pi.gate, name, key);
++	sem->pi.gate.owner = (struct task_struct *)RT_MUTEX_PI_TAG;
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	RCU_INIT_POINTER(sem->pi.drainer, NULL);
++	sem->pi.fair_boost = false;
++#endif
++}
++EXPORT_SYMBOL(__init_rwsem_pi);
++
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++void __init_rwsem_pi_boost(struct rw_semaphore *sem, const char *name,
++			   struct lock_class_key *key)
++{
++	__init_rwsem_pi(sem, name, key);
++	sem->pi.fair_boost = true;
++}
++EXPORT_SYMBOL_GPL(__init_rwsem_pi_boost);
++#endif
++
++/* Based on rwbase_rt: gate owners can inherit, draining readers cannot. */
++static inline void rwsem_pi_check_magic(struct rw_semaphore *sem)
++{
++#ifdef CONFIG_DEBUG_RWSEMS
++	DEBUG_LOCKS_WARN_ON(sem->magic != sem);
++#endif
++}
++
++static inline bool rwsem_pi_read_trylock(struct rw_semaphore *sem)
++{
++	bool acquired;
++
++	rwsem_pi_check_magic(sem);
++	acquired = rwbase_pi_read_trylock(&sem->pi.readers, &sem->pi.gate);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	if (acquired && sem->pi.fair_boost)
++		rwsem_boost_read_acquired(sem);
++#endif
++	return acquired;
++}
++
++static inline int rwsem_pi_read_lock(struct rw_semaphore *sem, int state)
++{
++	int ret;
++
++	rwsem_pi_check_magic(sem);
++	ret = rwbase_pi_read_lock(&sem->pi.readers, &sem->pi.gate, state);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	if (!ret && sem->pi.fair_boost)
++		rwsem_boost_read_acquired(sem);
++#endif
++	return ret;
++}
++
++static inline void rwsem_pi_read_unlock(struct rw_semaphore *sem)
++{
++	rwsem_pi_check_magic(sem);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	if (sem->pi.fair_boost)
++		rwsem_boost_read_releasing(sem);
++#endif
++	rwbase_pi_read_unlock(&sem->pi.readers, &sem->pi.gate);
++}
++
++static inline int rwsem_pi_write_lock(struct rw_semaphore *sem, int state)
++{
++	rwsem_pi_check_magic(sem);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	if (sem->pi.fair_boost)
++		return rwbase_pi_write_lock_boost(&sem->pi.readers, &sem->pi.gate,
++					       state, &sem->pi.drainer);
++#endif
++	return rwbase_pi_write_lock(&sem->pi.readers, &sem->pi.gate, state);
++}
++
++static inline bool rwsem_pi_write_trylock(struct rw_semaphore *sem)
++{
++	rwsem_pi_check_magic(sem);
++	return rwbase_pi_write_trylock(&sem->pi.readers, &sem->pi.gate);
++}
++
++static inline void rwsem_pi_write_release(struct rw_semaphore *sem, bool downgrade)
++{
++	rwsem_pi_check_magic(sem);
++#ifdef CONFIG_DEBUG_RWSEMS
++	DEBUG_LOCKS_WARN_ON(rt_mutex_owner(&sem->pi.gate) != current);
++#endif
++	rwbase_pi_write_release(&sem->pi.readers, &sem->pi.gate, downgrade);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	if (downgrade && sem->pi.fair_boost)
++		rwsem_boost_read_acquired(sem);
++#endif
++}
++
++#endif /* CONFIG_RWSEM_PI */
++
+ /*
+  * lock for reading
+  */
+ static inline void __down_read(struct rw_semaphore *sem)
+ {
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem)) {
++		rwsem_pi_read_lock(sem, TASK_UNINTERRUPTIBLE);
++		return;
++	}
++#endif
+ 	if (!rwsem_read_trylock(sem)) {
+ 		rwsem_down_read_slowpath(sem, TASK_UNINTERRUPTIBLE);
+ 		DEBUG_RWSEMS_WARN_ON(!is_rwsem_reader_owned(sem), sem);
+@@ -1347,6 +1471,10 @@ static inline void __down_read(struct rw_semaphore *sem)
+ 
+ static inline int __down_read_interruptible(struct rw_semaphore *sem)
+ {
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem))
++		return rwsem_pi_read_lock(sem, TASK_INTERRUPTIBLE);
++#endif
+ 	if (!rwsem_read_trylock(sem)) {
+ 		if (IS_ERR(rwsem_down_read_slowpath(sem, TASK_INTERRUPTIBLE)))
+ 			return -EINTR;
+@@ -1359,6 +1487,10 @@ static inline int __down_read_interruptible(struct rw_semaphore *sem)
+ 
+ static inline int __down_read_killable(struct rw_semaphore *sem)
+ {
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem))
++		return rwsem_pi_read_lock(sem, TASK_KILLABLE);
++#endif
+ 	if (!rwsem_read_trylock(sem)) {
+ 		if (IS_ERR(rwsem_down_read_slowpath(sem, TASK_KILLABLE)))
+ 			return -EINTR;
+@@ -1373,6 +1505,10 @@ static inline int __down_read_trylock(struct rw_semaphore *sem)
+ {
+ 	long tmp;
+ 
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem))
++		return rwsem_pi_read_trylock(sem);
++#endif
+ 	DEBUG_RWSEMS_WARN_ON(sem->magic != sem, sem);
+ 
+ 	/*
+@@ -1396,6 +1532,12 @@ static inline void __down_write(struct rw_semaphore *sem)
+ {
+ 	long tmp = RWSEM_UNLOCKED_VALUE;
+ 
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem)) {
++		rwsem_pi_write_lock(sem, TASK_UNINTERRUPTIBLE);
++		return;
++	}
++#endif
+ 	if (unlikely(!atomic_long_try_cmpxchg_acquire(&sem->count, &tmp,
+ 						      RWSEM_WRITER_LOCKED)))
+ 		rwsem_down_write_slowpath(sem, TASK_UNINTERRUPTIBLE);
+@@ -1407,6 +1549,10 @@ static inline int __down_write_killable(struct rw_semaphore *sem)
+ {
+ 	long tmp = RWSEM_UNLOCKED_VALUE;
+ 
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem))
++		return rwsem_pi_write_lock(sem, TASK_KILLABLE);
++#endif
+ 	if (unlikely(!atomic_long_try_cmpxchg_acquire(&sem->count, &tmp,
+ 						      RWSEM_WRITER_LOCKED))) {
+ 		if (IS_ERR(rwsem_down_write_slowpath(sem, TASK_KILLABLE)))
+@@ -1421,6 +1567,10 @@ static inline int __down_write_trylock(struct rw_semaphore *sem)
+ {
+ 	long tmp;
+ 
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem))
++		return rwsem_pi_write_trylock(sem);
++#endif
+ 	DEBUG_RWSEMS_WARN_ON(sem->magic != sem, sem);
+ 
+ 	tmp  = RWSEM_UNLOCKED_VALUE;
+@@ -1439,6 +1589,12 @@ static inline void __up_read(struct rw_semaphore *sem)
+ {
+ 	long tmp;
+ 
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem)) {
++		rwsem_pi_read_unlock(sem);
++		return;
++	}
++#endif
+ 	DEBUG_RWSEMS_WARN_ON(sem->magic != sem, sem);
+ 	DEBUG_RWSEMS_WARN_ON(!is_rwsem_reader_owned(sem), sem);
+ 
+@@ -1459,6 +1615,12 @@ static inline void __up_write(struct rw_semaphore *sem)
+ {
+ 	long tmp;
+ 
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem)) {
++		rwsem_pi_write_release(sem, false);
++		return;
++	}
++#endif
+ 	DEBUG_RWSEMS_WARN_ON(sem->magic != sem, sem);
+ 	/*
+ 	 * sem->owner may differ from current if the ownership is transferred
+@@ -1480,6 +1642,12 @@ static inline void __downgrade_write(struct rw_semaphore *sem)
+ {
+ 	long tmp;
+ 
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem)) {
++		rwsem_pi_write_release(sem, true);
++		return;
++	}
++#endif
+ 	/*
+ 	 * When downgrading from exclusive to shared ownership,
+ 	 * anything inside the write-locked region cannot leak
+@@ -1653,14 +1821,6 @@ void _down_write_nest_lock(struct rw_semaphore *sem, struct lockdep_map *nest)
+ }
+ EXPORT_SYMBOL(_down_write_nest_lock);
+ 
+-void down_read_non_owner(struct rw_semaphore *sem)
+-{
+-	might_sleep();
+-	__down_read(sem);
+-	__rwsem_set_reader_owned(sem, NULL);
+-}
+-EXPORT_SYMBOL(down_read_non_owner);
+-
+ void down_write_nested(struct rw_semaphore *sem, int subclass)
+ {
+ 	might_sleep();
+@@ -1684,11 +1844,46 @@ int __sched down_write_killable_nested(struct rw_semaphore *sem, int subclass)
+ }
+ EXPORT_SYMBOL(down_write_killable_nested);
+ 
++#endif /* CONFIG_DEBUG_LOCK_ALLOC */
++
++#if defined(CONFIG_DEBUG_LOCK_ALLOC) || defined(CONFIG_RWSEM_PI)
++void down_read_non_owner(struct rw_semaphore *sem)
++{
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem)) {
++		might_sleep();
++		rwsem_pi_check_magic(sem);
++		/* Transferable reads cannot occupy a per-task boost slot. */
++		rwbase_pi_read_lock(&sem->pi.readers, &sem->pi.gate,
++				    TASK_UNINTERRUPTIBLE);
++		return;
++	}
++#endif
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
++	might_sleep();
++	__down_read(sem);
++	__rwsem_set_reader_owned(sem, NULL);
++#else
++	down_read(sem);
++#endif
++}
++EXPORT_SYMBOL(down_read_non_owner);
++
+ void up_read_non_owner(struct rw_semaphore *sem)
+ {
++#ifdef CONFIG_RWSEM_PI
++	if (rwsem_uses_pi(sem)) {
++		rwsem_pi_check_magic(sem);
++		rwbase_pi_read_unlock(&sem->pi.readers, &sem->pi.gate);
++		return;
++	}
++#endif
++#ifdef CONFIG_DEBUG_LOCK_ALLOC
+ 	DEBUG_RWSEMS_WARN_ON(!is_rwsem_reader_owned(sem), sem);
+ 	__up_read(sem);
++#else
++	up_read(sem);
++#endif
+ }
+ EXPORT_SYMBOL(up_read_non_owner);
+-
+ #endif
+diff --git a/kernel/sched/core.c b/kernel/sched/core.c
+index bcb313b1e..f6aa3e603 100644
+--- a/kernel/sched/core.c
++++ b/kernel/sched/core.c
+@@ -11,6 +11,7 @@
+ #undef CREATE_TRACE_POINTS
+ 
+ #include "sched.h"
++#include <linux/irq_work.h>
+ 
+ #include <linux/nospec.h>
+ 
+@@ -3091,6 +3092,11 @@ static void __sched_fork(unsigned long clone_flags, struct task_struct *p)
+ 	p->se.nr_migrations		= 0;
+ 	p->se.vruntime			= 0;
+ 	INIT_LIST_HEAD(&p->se.group_node);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	p->rwsem_boost_nr = 0;
++	p->rwsem_boost_active = false;
++	INIT_LIST_HEAD(&p->rwsem_boost_node);
++#endif
+ 
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+ 	p->se.cfs_rq			= NULL;
+@@ -4018,6 +4024,9 @@ void scheduler_tick(void)
+ 	thermal_pressure = arch_scale_thermal_pressure(cpu_of(rq));
+ 	update_thermal_load_avg(rq_clock_thermal(rq), rq, thermal_pressure);
+ 	curr->sched_class->task_tick(rq, curr, 0);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	rwsem_boost_tick(rq);
++#endif
+ 	calc_global_load_tick(rq);
+ 	psi_task_tick(rq);
+ 
+@@ -4517,6 +4526,9 @@ static void __sched notrace __schedule(bool preempt)
+ 	clear_preempt_need_resched();
+ 
+ 	if (likely(prev != next)) {
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++		rwsem_boost_switch_out(rq, prev);
++#endif
+ 		rq->nr_switches++;
+ 		/*
+ 		 * RCU users of rcu_dereference(rq->curr) may not see
+@@ -4831,12 +4843,28 @@ static void __setscheduler_prio(struct task_struct *p, int prio)
+ 		p->sched_class = &fair_sched_class;
+ 
+ 	p->prio = prio;
++#ifdef CONFIG_RWLOCK_PI_MULTI
++	/* One shot. Never take a waitqueue lock under pi_lock or rq->lock. */
++	if (unlikely(p->mr_notify)) {
++		struct irq_work *notify = p->mr_notify;
++
++		lockdep_assert_held(&p->pi_lock);
++		WRITE_ONCE(p->mr_notify, NULL);
++		irq_work_queue(notify);
++	}
++#endif
+ }
+ 
+ #ifdef CONFIG_RT_MUTEXES
+ 
+-static inline int __rt_effective_prio(struct task_struct *pi_task, int prio)
++static inline int __rt_effective_prio(struct task_struct *p,
++				      struct task_struct *pi_task, int prio)
+ {
++#ifdef CONFIG_RWLOCK_PI_MULTI
++	lockdep_assert_held(&p->pi_lock);
++	if (unlikely(p->mr_sources))
++		prio = min(prio, p->mr_sources->prio);
++#endif
+ 	if (pi_task)
+ 		prio = min(prio, pi_task->prio);
+ 
+@@ -4847,7 +4875,7 @@ static inline int rt_effective_prio(struct task_struct *p, int prio)
+ {
+ 	struct task_struct *pi_task = rt_mutex_get_top_task(p);
+ 
+-	return __rt_effective_prio(pi_task, prio);
++	return __rt_effective_prio(p, pi_task, prio);
+ }
+ 
+ /*
+@@ -4870,7 +4898,7 @@ void rt_mutex_setprio(struct task_struct *p, struct task_struct *pi_task)
+ 	struct rq *rq;
+ 
+ 	/* XXX used to be waiter->prio, not waiter->task->prio */
+-	prio = __rt_effective_prio(pi_task, p->normal_prio);
++	prio = __rt_effective_prio(p, pi_task, p->normal_prio);
+ 
+ 	/*
+ 	 * If nothing changed; bail early.
+@@ -7184,6 +7212,9 @@ void __init sched_init(void)
+ 		rq->max_idle_balance_cost = sysctl_sched_migration_cost;
+ 
+ 		INIT_LIST_HEAD(&rq->cfs_tasks);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++		INIT_LIST_HEAD(&rq->rwsem_boost_holders);
++#endif
+ 
+ 		rq_attach_root(rq, &def_root_domain);
+ #ifdef CONFIG_NO_HZ_COMMON
+diff --git a/kernel/sched/fair.c b/kernel/sched/fair.c
+index a2842a6ce..a888995ca 100644
+--- a/kernel/sched/fair.c
++++ b/kernel/sched/fair.c
+@@ -20,6 +20,9 @@
+  *  Adaptive scheduling granularity, math enhancements by Peter Zijlstra
+  *  Copyright (C) 2007 Red Hat, Inc., Peter Zijlstra
+  */
++#include <linux/lock_pi_stats.h>
++#include <linux/rwsem.h>
++
+ #include "sched.h"
+ 
+ /*
+@@ -3136,6 +3139,155 @@ void reweight_task(struct task_struct *p, const struct load_weight *lw)
+ 	load->inv_weight = lw->inv_weight;
+ }
+ 
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++/*
++ * The list and weight are rq-locked. Only current writes its slots, with
++ * IRQs off. Sample them only on that CPU, or while the task is not running
++ * and cannot start (rq locked).
++ */
++static bool rwsem_boost_reweight(struct task_struct *p, bool sample)
++{
++	int prio = p->static_prio;
++	struct load_weight lw;
++	unsigned int i;
++
++	if (sample) {
++		rcu_read_lock();
++		for (i = 0; i < p->rwsem_boost_nr; i++) {
++			struct rw_semaphore *sem = p->rwsem_boost_held[i];
++			struct task_struct *writer = rcu_dereference(sem->pi.drainer);
++
++			/* The writer unpublishes before it can return and exit. */
++			if (writer)
++				prio = min(prio, max(MAX_RT_PRIO, READ_ONCE(writer->prio)));
++		}
++		rcu_read_unlock();
++	}
++	prio -= MAX_RT_PRIO;
++	lw.weight = scale_load(sched_prio_to_weight[prio]);
++	lw.inv_weight = sched_prio_to_wmult[prio];
++	if (p->se.load.weight == lw.weight)
++		return false;
++	if (lw.weight > p->se.load.weight)
++		lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_REWEIGHT_UP);
++	else
++		lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_REWEIGHT_DOWN);
++	reweight_task(p, &lw);
++	/* Publish withdrawal only after the base weight is restored. */
++	smp_store_release(&p->rwsem_boost_active, prio != p->static_prio - MAX_RT_PRIO);
++	return true;
++}
++
++static void rwsem_boost_enqueue(struct rq *rq, struct task_struct *p)
++{
++	/* Includes remote policy/PI changes to a task still running on rq. */
++	if (task_current(rq, p))
++		return;
++	if (!p->rwsem_boost_nr || task_has_idle_policy(p))
++		return;
++	list_add_tail(&p->rwsem_boost_node, &rq->rwsem_boost_holders);
++	lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_ENQUEUE);
++	rwsem_boost_reweight(p, true);
++}
++
++static void rwsem_boost_dequeue(struct task_struct *p)
++{
++	if (list_empty(&p->rwsem_boost_node))
++		return;
++	list_del_init(&p->rwsem_boost_node);
++	/* Restore while still a fair entity, including before PI class changes. */
++	rwsem_boost_reweight(p, false);
++}
++
++static void rwsem_boost_track_current(struct rq *rq, struct task_struct *p)
++{
++	if (p->sched_class != &fair_sched_class || !task_on_rq_queued(p) ||
++	    task_has_idle_policy(p))
++		return;
++	if (p->rwsem_boost_nr) {
++		if (list_empty(&p->rwsem_boost_node)) {
++			list_add_tail(&p->rwsem_boost_node, &rq->rwsem_boost_holders);
++			lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_ENQUEUE);
++		}
++	} else if (!list_empty(&p->rwsem_boost_node)) {
++		list_del_init(&p->rwsem_boost_node);
++	}
++}
++
++void rwsem_boost_switch_out(struct rq *rq, struct task_struct *p)
++{
++	rwsem_boost_track_current(rq, p);
++}
++
++void rwsem_boost_tick(struct rq *rq)
++{
++	struct list_head *head = &rq->rwsem_boost_holders;
++	struct task_struct *p, *first;
++	bool changed = false;
++	int budget = 8;
++
++	rwsem_boost_track_current(rq, rq->curr);
++	if (list_empty(head))
++		return;
++	first = list_first_entry(head, struct task_struct, rwsem_boost_node);
++	do {
++		p = list_first_entry(head, struct task_struct, rwsem_boost_node);
++		list_move_tail(&p->rwsem_boost_node, head);
++		changed |= rwsem_boost_reweight(p, true);
++	} while (--budget && head->next != &first->rwsem_boost_node);
++	if (changed && rq->curr->sched_class == &fair_sched_class)
++		resched_curr(rq);
++}
++
++void rwsem_boost_read_acquired(struct rw_semaphore *sem)
++{
++	struct task_struct *p = current;
++	unsigned long flags;
++
++	/* The experimental opt-in contract is process-context, owner-only. */
++	if (in_interrupt() || irqs_disabled())
++		return;
++	if (p->rwsem_boost_nr == ARRAY_SIZE(p->rwsem_boost_held)) {
++		lock_pi_stats_inc(LOCK_PI_STAT_BOOST_C_SLOT_FULL);
++		return;
++	}
++	local_irq_save(flags);
++	p->rwsem_boost_held[p->rwsem_boost_nr++] = sem;
++	local_irq_restore(flags);
++}
++
++void rwsem_boost_read_releasing(struct rw_semaphore *sem)
++{
++	struct task_struct *p = current;
++	struct rq_flags rf;
++	struct rq *rq;
++	unsigned long flags;
++	unsigned int i = p->rwsem_boost_nr;
++
++	while (i && p->rwsem_boost_held[i - 1] != sem)
++		i--;
++	if (!i)
++		return;
++	local_irq_save(flags);
++	p->rwsem_boost_held[i - 1] = p->rwsem_boost_held[--p->rwsem_boost_nr];
++	/*
++	 * No local sampler can apply a boost between removal and this
++	 * check; remote scheduler changes can only withdraw one.
++	 */
++	if (smp_load_acquire(&p->rwsem_boost_active)) {
++		rq = task_rq_lock(p, &rf);
++		if (!list_empty(&p->rwsem_boost_node)) {
++			update_rq_clock(rq);
++			if (!p->rwsem_boost_nr)
++				list_del_init(&p->rwsem_boost_node);
++			rwsem_boost_reweight(p, true);
++		}
++		task_rq_unlock(rq, p, &rf);
++	}
++	local_irq_restore(flags);
++}
++#endif
++
+ #ifdef CONFIG_FAIR_GROUP_SCHED
+ #ifdef CONFIG_SMP
+ /*
+@@ -5789,6 +5941,9 @@ enqueue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 
+ 	assert_list_leaf_cfs_rq(rq);
+ 
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	rwsem_boost_enqueue(rq, p);
++#endif
+ 	hrtick_update(rq);
+ }
+ 
+@@ -5807,6 +5962,9 @@ static void dequeue_task_fair(struct rq *rq, struct task_struct *p, int flags)
+ 	int idle_h_nr_running = task_has_idle_policy(p);
+ 	bool was_sched_idle = sched_idle_rq(rq);
+ 
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	rwsem_boost_dequeue(p);
++#endif
+ 	util_est_dequeue(&rq->cfs, p);
+ 
+ 	for_each_sched_entity(se) {
+diff --git a/kernel/sched/sched.h b/kernel/sched/sched.h
+index 2a43d95da..3dca2b572 100644
+--- a/kernel/sched/sched.h
++++ b/kernel/sched/sched.h
+@@ -992,6 +992,9 @@ struct rq {
+ 	int			online;
+ 
+ 	struct list_head cfs_tasks;
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++	struct list_head rwsem_boost_holders;
++#endif
+ 
+ 	struct sched_avg	avg_rt;
+ 	struct sched_avg	avg_dl;
+@@ -1939,6 +1942,10 @@ extern void init_sched_rt_class(void);
+ extern void init_sched_fair_class(void);
+ 
+ extern void reweight_task(struct task_struct *p, const struct load_weight *lw);
++#ifdef CONFIG_RWSEM_PI_SCHED_BOOST
++void rwsem_boost_tick(struct rq *rq);
++void rwsem_boost_switch_out(struct rq *rq, struct task_struct *p);
++#endif
+ 
+ extern void resched_curr(struct rq *rq);
+ extern void resched_cpu(int cpu);
