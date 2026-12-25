@@ -13,7 +13,7 @@
 主要内容：
 
 - `CONFIG_MUTEX_PI` / `CONFIG_RWSEM_PI` / `CONFIG_RWLOCK_PI`：利用 `task_struct` 指针低位标记（`RT_MUTEX_PI_TAG`）和 `union` 复用，在保持原生 `mutex`（32 B）、`rwsem`（40 B）与自旋 `rwlock_t`（8 B）体积不变的前提下支持按锁 PI；任务上下文读写锁独立为 `rwlock_pi_t`（40 B）。三类锁支持全部 6 种排列 × 同/跨核共 12 条跨锁传递链与等待者取消恢复。
-- `CONFIG_RWSEM_PI_SCHED_BOOST`：默认关闭的可选特性，在写者排空阶段通过 RCU 标记和延迟登记对被抢占的 CFS 读者做本地重加权，4–20 vCPU 下排空中位时延降低 31%–53%。
+- `CONFIG_RWSEM_PI_SCHED_BOOST`：默认关闭的可选特性，在写者排空阶段通过 RCU 标记和延迟登记对被抢占的 CFS 读者做本地重加权，4/8/20 vCPU 固定绑核下排空中位时延降低 27.8%–53.5%。
 - `CONFIG_RWLOCK_PI_PAIRED_MR`：配对多读者 PI 后端，支持写者同时向多名活跃读者传递实时优先级并接入跨锁链；包含内存分配失败时的四级回退机制（全局应急记录、任务内嵌记录、分组共享记录、锁内备用记录），以及写者通告、队首批量交接和按核数调整的轮询策略。
 - `CONFIG_LOCK_PI_STATS`：默认关闭的 `/proc/lock_pi_stats` 统计接口。
 
@@ -21,7 +21,7 @@
 
 ## 文档与视频
 
-- 设计文档：待上传至 [docs/](docs/)
+- 设计文档：[面向通用 Linux 5.10 的零膨胀三锁 PI 架构与多读者优先级继承.pdf](docs/面向通用%20Linux%205.10%20的零膨胀三锁%20PI%20架构与多读者优先级继承.pdf)
 - 构建与验证说明：[docs/OS_LOCK_README.md](docs/OS_LOCK_README.md)
 - 原版基线说明：[docs/OS_LOCK_BASELINE.md](docs/OS_LOCK_BASELINE.md)
 - 解说视频（百度网盘）：
