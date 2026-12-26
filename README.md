@@ -17,7 +17,7 @@
 - `CONFIG_RWLOCK_PI_PAIRED_MR`：配对多读者 PI 后端，支持写者同时向多名活跃读者传递实时优先级并接入跨锁链；包含内存分配失败时的四级回退机制（全局应急记录、任务内嵌记录、分组共享记录、锁内备用记录），以及写者通告、队首批量交接和按核数调整的轮询策略。
 - `CONFIG_LOCK_PI_STATS`：默认关闭的 `/proc/lock_pi_stats` 统计接口。
 
-已完成 x86-64（KVM）与 ARM64（4 核 QEMU）功能回归、LKMM（`herd7`）内存序检查、两台 8 核 KVM 超 1 小时合计 8.69 亿次读写及 2,240 轮分配失败故障注入测试，以及双核取消 6,400 用例回归。
+已完成 x86-64（KVM）与 ARM64（4 核 QEMU）功能回归、LKMM（`herd7`）内存序检查、双 8 核 KVM 持续压测完成 8.69 亿次读写及 2,240 轮分配失败故障注入（最终修订后已复测），以及普通、KASAN、KCSAN 三镜像 6,400 用例双核取消回归。
 
 ## 文档与视频
 
@@ -25,8 +25,8 @@
 - 构建与验证说明：[docs/OS_LOCK_README.md](docs/OS_LOCK_README.md)
 - 原版基线说明：[docs/OS_LOCK_BASELINE.md](docs/OS_LOCK_BASELINE.md)
 - 解说视频（百度网盘）：
-  - 链接：待补充
-  - 提取码：待补充
+  - 链接：https://pan.baidu.com/s/1FvTQtuKpp_89hwKL5CRAsw?pwd=cbuk
+  - 提取码：`cbuk`
 
 ## 目录说明
 
